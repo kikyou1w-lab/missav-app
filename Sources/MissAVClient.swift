@@ -168,7 +168,11 @@ enum MissAVAdFilter {
     ]
 
     /// 站内白名单域名：站内链接和 surrit 播放域名保留，其余外链视为推广
-    static let allowedHosts = ["missav.ai", "missav.ws", "missav123.com", "surrit.com"]
+    /// 注意：站方详情链接是绝对地址 https://missav.media/en/...，
+    /// missav.media / missav.fans 必须在白名单里，否则 stripAds 会把
+    /// 站内卡片链接整段删掉，parseList 一个都抓不到（分类空数据的
+    /// 一半根因）；mrstcdn.store 是封面 / 播放 CDN。
+    static let allowedHosts = ["missav.ai", "missav.ws", "missav123.com", "missav.media", "missav.fans", "surrit.com", "mrstcdn.store"]
 
     static func isPromo(_ s: String?) -> Bool {
         guard let s, !s.isEmpty else { return false }
@@ -178,6 +182,15 @@ enum MissAVAdFilter {
 
     static func stripAds(_ html: String) -> String {
         var result = html
+        // 0. 先删 Alpine 指令属性（x-data / x-init / x-show / @click / :class …）：
+        //    属性值本身就是 JS 源码（含 searchHistory、Cookies.set），且值里
+        //    常有 =>，后面 stripTags 会在第一个 > 处把标签截断、把后半段
+        //    JS 当正文漏出来。只删属性、留标签本身。
+        result = MissAVRX.replace(
+            #"(?s)\s+(?:x-data|x-init|x-show|x-text|x-html|x-model|x-bind(?::[a-zA-Z0-9_-]+)?|x-on(?::[a-zA-Z0-9_.-]+)?|@[a-zA-Z0-9_.-]+|:[a-zA-Z0-9_.-]+)\s*=\s*"[^"]*""#,
+            in: result, with: "",
+            options: [.caseInsensitive]
+        )
         // 1. 脚本 / 样式 / 模板 / 兜底内容 / 内嵌框整段删
         for tag in ["script", "style", "template", "noscript", "iframe"] {
             result = MissAVRX.replace(
@@ -188,9 +201,11 @@ enum MissAVAdFilter {
         }
         // 2. 广告标记元素整块删
         result = removeAdElements(result)
-        // 3. 站外推广链接整段删（白名单域名之外）
+        // 3. 站外推广链接整段删（白名单域名之外；missav.media / .fans /
+        //    mrstcdn.store 必须在白名单里，站内卡片链接和封面 CDN 都是
+        //    这些域名，删了就解析不到卡片）
         result = MissAVRX.replace(
-            "(?s)<a\\b[^>]*href=\"https?://(?!(?:[a-z0-9-]+\\.)*(?:missav\\.ai|missav\\.ws|missav123\\.com|surrit\\.com))[^\\\"]*\"[^>]*>.*?</a>",
+            "(?s)<a\\b[^>]*href=\"https?://(?!(?:[a-z0-9-]+\\.)*(?:missav\\.ai|missav\\.ws|missav123\\.com|missav\\.media|missav\\.fans|surrit\\.com|mrstcdn\\.store))[^\\\"]*\"[^>]*>.*?</a>",
             in: result, with: "",
             options: [.caseInsensitive]
         )
@@ -306,9 +321,47 @@ enum MissAVParse {
 
     /// 详情页字段：找到 label 文本，取到所在小块结束前的内容，提 <a> 文本；
     /// 没有 <a> 则取冒号后的纯文本。推广文案直接过滤掉。
+    ///
+    /// label 定位必须收紧：站方真实结构是 <span>Code:</span> 这种独立词加冒号。
+    /// 直接 range(of:) 会命中 JS 里的同名标识（body 的 x-data 里有
+    /// codeURIComponent、弹窗上有 labelledby、meta 里有 director），窗口
+    /// 截到后面大段 Alpine/JS 源码，再经 clean 当正文漏到界面上——详情页
+    /// 标题下那段 searchHistory、Cookies.set 就是这么来的。所以这里只认
+    /// 独立词（前后都不是标识符字符）且后面跟冒号的出现位置；再加一道
+    /// JS 特征兜底，带脚本特征的文本一律不要。
+    static func fieldLabelRange(_ html: String, label: String) -> Range<String.Index>? {
+        var from = html.startIndex
+        while let r = html.range(of: label, options: .caseInsensitive, range: from..<html.endIndex) {
+            let beforeOK: Bool = {
+                guard r.lowerBound > html.startIndex else { return true }
+                let c = html[html.index(before: r.lowerBound)]
+                return !(c.isLetter || c.isNumber || c == "_" || c == "-")
+            }()
+            let afterOK: Bool = {
+                guard r.upperBound < html.endIndex else { return false }
+                let c = html[r.upperBound]
+                return !(c.isLetter || c.isNumber || c == "_" || c == "-")
+            }()
+            if beforeOK, afterOK {
+                var idx = r.upperBound
+                while idx < html.endIndex && html[idx].isWhitespace { idx = html.index(after: idx) }
+                if idx < html.endIndex && html[idx] == ":" { return r }
+            }
+            from = r.upperBound
+        }
+        return nil
+    }
+
+    /// JS 源码特征：字段值里出现这些一定是脚本漏出来的，不是正文。
+    static func looksLikeJS(_ s: String) -> Bool {
+        ["searchHistory", "Cookies.", "getSearchHistory", "window.", "document.",
+         "localStorage", "=>", "function(", "JSON.stringify", "addEventListener"]
+            .contains { s.contains($0) }
+    }
+
     static func fieldValues(_ html: String, label: String) -> [String] {
         let labels = ["Release date", "Code", "Title", "Actress", "Genre", "Series", "Maker", "Director", "Label"]
-        guard let labelRange = html.range(of: label, options: .caseInsensitive) else { return [] }
+        guard let labelRange = fieldLabelRange(html, label: label) else { return [] }
         let tail = String(html[labelRange.upperBound...])
         var window = String(tail.prefix(3000))
         // 截到本字段所在小块结束：四个闭标签里位置最早的那个
@@ -328,22 +381,28 @@ enum MissAVParse {
         }
         let links = MissAVRX.all(#"<a\b[^>]*>([\s\S]*?)</a>"#, in: window)
             .map { MissAVText.clean($0.g(1)) }
-            .filter { !$0.isEmpty && !MissAVAdFilter.isPromo($0) }
+            .filter { !$0.isEmpty && !MissAVAdFilter.isPromo($0) && !looksLikeJS($0) }
         if !links.isEmpty { return links }
         var text = MissAVText.clean(window)
         if let colon = text.firstIndex(of: ":") ?? text.firstIndex(of: "：") {
             text = MissAVText.clean(String(text[text.index(after: colon)...]))
         }
-        guard !text.isEmpty, !MissAVAdFilter.isPromo(text) else { return [] }
+        // 字段值都是短文本（编号 / 日期 / 人名 / 厂牌）：超长或带 JS 特征
+        // 的一定是脚本漏出来的，直接丢掉，别当正文显示。
+        guard !text.isEmpty, !MissAVAdFilter.isPromo(text), !looksLikeJS(text), text.count <= 200 else { return [] }
         return [text]
     }
 
     // MARK: 列表卡片
 
-    /// 详情链接：/{语言}/{编号}，前缀 /dm265/ 可变，按 href 原样取。
-    /// 编号必须含数字（DLDSS-576、SIRO-5778、FC2-PPV-1234567），
-    /// 这样 /en/genres/...、/en/actresses/Yukine-Nagasaki 这类无数字 slug 自动排除。
-    static let detailLinkPattern = #"href="((?:/dm\d+)?/(?:en|zh|ja|ko)/([a-z0-9]+(?:-[a-z0-9]+)*))[^"]*""#
+    /// 详情链接：站方用绝对地址 https://missav.media/en/编号（相对地址
+    /// /en/编号 也可能出现），前缀 /dm265/ 可变，按 href 原样取相对
+    /// path（第 1 组）；编号必须含数字（DLDSS-576、SIRO-5778、
+    /// FC2-PPV-1234567），这样 /en/genres/...、/en/actresses/Yukine-Nagasaki
+    /// 这类无数字 slug 自动排除。
+    /// 旧写法只认 href="/en/..." 相对地址，站方实际全是绝对地址，
+    /// parseList 一条都匹配不到，分类永远空——这是分类空数据的另一半根因。
+    static let detailLinkPattern = #"href="(?:https?://(?:[a-z0-9-]+\.)*missav\.[a-z]+)?((?:/dm\d+)?/(?:en|zh|ja|ko)/([a-z0-9]+(?:-[a-z0-9]+)*))[^"]*""#
 
     static func parseCard(linkGroups: [String?], chunk: String) -> VideoCard? {
         guard let path = linkGroups.g(1), var rawCode = linkGroups.g(2) else { return nil }
@@ -371,34 +430,66 @@ enum MissAVParse {
             }
         }
         guard !title.isEmpty, !MissAVAdFilter.isPromo(title) else { return nil }
-        // 封面：卡片图是懒加载，取 data-src / data-original / src；1px 占位和 data: URI 不要
+        // 真卡片块里一定有封面图（cover-t.jpg）或时长；导航 / 页脚的
+        // 链接（/en/actresses、/en/10musume 这类）两者都没有，拦在这里，
+        // 否则它们会被当成视频卡片混进列表。
+        guard chunk.contains("cover-t.jpg") || !duration.isEmpty else { return nil }
+        // 封面：卡片图是懒加载，取 data-src / data-original / src；1px 占位和 data: URI 不要。
+        // 注意顺序：卡片块里 <video data-src="...preview.mp4"> 在 <img data-src="...cover-t.jpg">
+        // 前面，直接取第一个会把预览视频当封面，缩略图加载不出来；优先取 cover-t.jpg。
         var cover = ""
+        var firstCandidate = ""
         for groups in MissAVRX.all(#"(?:data-src|data-original|src)\s*=\s*"([^"]+)""#, in: chunk) {
             guard let u = groups.g(1), !u.isEmpty else { continue }
             if u.hasPrefix("data:") { continue }
             let lower = u.lowercased()
             if lower.contains("placeholder") || lower.contains("blank") || lower.contains("1px") { continue }
             if lower.contains(".gif") && !lower.contains("thumb") { continue }
-            cover = MissAVText.normalizeHTTPS(u)
-            break
+            if lower.contains(".mp4") { continue }
+            let normalized = MissAVText.normalizeHTTPS(u)
+            if firstCandidate.isEmpty { firstCandidate = normalized }
+            if lower.contains("cover-t.jpg") {
+                cover = normalized
+                break
+            }
         }
+        if cover.isEmpty { cover = firstCandidate }
         let uncensored = leak
             || chunk.range(of: "Uncensored", options: .caseInsensitive) != nil
             || chunk.contains("無碼") || chunk.contains("无码")
+        // 中字版本身就是独立条目（编号带 -chinese-subtitle 后缀），卡片上打中字标。
+        let hasChineseSubtitle = rawCode.hasSuffix("-chinese-subtitle")
         return VideoCard(
             id: id, code: id.uppercased(), title: title, cover: cover,
-            duration: duration, uncensored: uncensored, detailPath: path
+            duration: duration, uncensored: uncensored, detailPath: path,
+            hasChineseSubtitle: hasChineseSubtitle
         )
     }
 
     /// 整页抓卡片：先去广告，再按详情链接切段解析，去重。空页返回 []，由调用方抛 empty。
     /// 直接用正则匹配的 range 定位（不用字符串查找，同一 href 出现两次时也不会错位）。
+    /// 同一张卡片在 HTML 里有 3 个链接（封面、时长、标题），编号相同且紧挨着；
+    /// 把连续同编号的几段拼成一段再解析，否则封面（在第一段）和标题 / 时长
+    /// （在后两段）永远不在同一段里，封面取不到、标题取不到。
     static func parseList(html: String) -> [VideoCard] {
         let cleanHTML = MissAVAdFilter.stripAds(html)
         guard let re = try? NSRegularExpression(pattern: detailLinkPattern) else { return [] }
         let matches = re.matches(in: cleanHTML, range: NSRange(cleanHTML.startIndex..., in: cleanHTML))
         var out: [VideoCard] = []
         var seen = Set<String>()
+        var pendingID = ""
+        var pendingGroups: [String?]? = nil
+        var pendingChunk = ""
+        func flush() {
+            guard let groups = pendingGroups, !pendingChunk.isEmpty else { return }
+            if let card = parseCard(linkGroups: groups, chunk: pendingChunk), !seen.contains(card.id) {
+                seen.insert(card.id)
+                out.append(card)
+            }
+            pendingID = ""
+            pendingGroups = nil
+            pendingChunk = ""
+        }
         for (idx, m) in matches.enumerated() {
             guard let matchRange = Range(m.range, in: cleanHTML) else { continue }
             let groups: [String?] = (0..<m.numberOfRanges).map { i in
@@ -415,11 +506,18 @@ enum MissAVParse {
                 end = cleanHTML.index(start, offsetBy: min(4000, cleanHTML.distance(from: start, to: cleanHTML.endIndex)))
             }
             let chunk = String(cleanHTML[start..<end])
-            if let card = parseCard(linkGroups: groups, chunk: chunk), !seen.contains(card.id) {
-                seen.insert(card.id)
-                out.append(card)
+            let code = groups.g(2)?.lowercased() ?? ""
+            let (id, _) = baseCode(code)
+            if !id.isEmpty, id == pendingID {
+                pendingChunk += chunk
+            } else {
+                flush()
+                pendingID = id
+                pendingGroups = groups
+                pendingChunk = chunk
             }
         }
+        flush()
         return out
     }
 
@@ -503,7 +601,60 @@ enum MissAVParse {
         return HomeResponse(sections: sections)
     }
 
-    // MARK: m3u8 三级回退（只从公开方法重写，未用真实 HTML 验证）
+    // MARK: m3u8 提取（2026-12-02 用真实详情页 HTML 验证过）
+    //
+    // 0）Dean Edwards 打包 JS（当前唯一正路）：详情页播放地址藏在
+    //    eval(function(p,a,c,k,e,d){...}('...',17,17,'m3u8|...|source'.split('|'),0,{})) 里，
+    //    解包后是 source='https://c-surrit.mrstcdn.store/{uuid}/playlist.m3u8'
+    //    （主播放列表，另有 720p/1080p 分档）。dldss-576、cawb-056、
+    //    cawb-073-uncensored-leak 三个详情页同款格式，解出的主列表
+    //    curl 实测 200、692 字节、是合法 master m3u8（有 Referer 和
+    //    无 Referer 都 200）；旧地址 https://surrit.mrstcdn.store/... 回
+    //    403 "Cloudflare protection detected"，CDN 早就换了。
+    // 1）～3）是旧格式回退（surrit.com 时代），留着以防站方改回去。
+
+    /// 解 Dean Edwards 打包串：按进制把字典词按下标倒序代回打包串，
+    /// 再从解出的源码里提 master playlist 地址。
+    static func streamURLFromPackedJS(_ html: String) -> String? {
+        guard let kString = MissAVRX.first(#"'(m3u8\|[^']*)'\.split\('\|'\)"#, in: html).g(1) else { return nil }
+        let packedGroups = MissAVRX.first(#"\}\('(.*?)',(\d+),(\d+),'"#, in: html)
+        guard let packed = packedGroups.g(1),
+              let base = Int(packedGroups.g(2) ?? ""),
+              let count = Int(packedGroups.g(3) ?? ""),
+              base >= 2, base <= 36, count > 0
+        else { return nil }
+        let dict = kString.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard dict.count >= count else { return nil }
+        var decoded = packed
+        // 打包器就是倒序代回：下标从 count-1 到 0，词为空跳过（空词
+        // 对应的原字符保持原样，比如字典第 12 项是空串时 'c' 保留，
+        // 拼出 c-surrit.mrstcdn.store 这个 host 前缀）。
+        for idx in stride(from: count - 1, through: 0, by: -1) {
+            let word = dict[idx]
+            guard !word.isEmpty else { continue }
+            let token = baseDigits(idx, base: base)
+            let pattern = "\\b\(NSRegularExpression.escapedPattern(for: token))\\b"
+            // 替换模板里的 $ 要转义成 $$，否则会被当成捕获组引用
+            let template = word.replacingOccurrences(of: "$", with: "$$")
+            decoded = MissAVRX.replace(pattern, in: decoded, with: template)
+        }
+        // 解出的源码里只有 master 含 playlist.m3u8（720p/1080p 分档
+        // 是 video.m3u8），取第一个就是自适应主列表，AVPlayer 自己选档。
+        return MissAVRX.first(#"https://[A-Za-z0-9\-./_]+playlist\.m3u8"#, in: decoded).g(0)
+    }
+
+    /// 数字转指定进制（打包器词典下标用的是该进制写法，如 17 进制的 16 是 "g"）
+    private static func baseDigits(_ n: Int, base: Int) -> String {
+        let digits = Array("0123456789abcdefghijklmnopqrstuvwxyz")
+        guard n > 0 else { return "0" }
+        var value = n
+        var out = ""
+        while value > 0 {
+            out = String(digits[value % base]) + out
+            value /= base
+        }
+        return out
+    }
 
     /// 1）混淆 JS：'m3u8|...|video，捕获组按 | 切分倒序拼
     ///    https://surrit.com/{uuid}/playlist.m3u8
@@ -550,7 +701,8 @@ enum MissAVParse {
     }
 
     static func extractStreamURL(_ html: String) -> String? {
-        streamURLFromObfuscatedJS(html)
+        streamURLFromPackedJS(html)
+            ?? streamURLFromObfuscatedJS(html)
             ?? streamURLFromDirectLink(html)
             ?? streamURLFromSurritPath(html)
     }
@@ -656,8 +808,11 @@ actor MissAVClient {
     /// 黑料也是写死当前版 Safari UA 直连，不用默认的 CFNetwork UA）
     static let iPhoneUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-    /// 同站域名只写一处，按顺序试
-    static let hosts = ["missav.ai", "missav.ws", "missav123.com"]
+    /// 同站域名只写一处，按顺序试。missav.media / .fans 放最前面：
+    /// 服务器实测它们直接回 200、服务端渲染（列表 12 张卡片、详情
+    /// 200），不弹 Cloudflare 挑战；missav.ai / .ws / .123 全是
+    /// 403 Just a moment，只能走 WebView 兜底，放后面当后备。
+    static let hosts = ["missav.media", "missav.fans", "missav.ai", "missav.ws", "missav123.com"]
 
     /// 上次成功的域名下标，下次先试它
     private var hostIndex = 0
@@ -802,12 +957,33 @@ actor MissAVClient {
     func detail(code: String, language: String = "en") async throws -> VideoDetail {
         let normalized = MissAVParse.normalizeCode(code)
         guard !normalized.isEmpty else { throw MissAVError.badURL }
+        // 中字版探测和主详情并行跑：中字版是独立条目（编号 + "-chinese-subtitle"），
+        // 200 即存在、404 即没有；探测失败一律当没有，原版照常播，不卡详情加载。
+        let isChineseVersion = normalized.hasSuffix("-chinese-subtitle")
+        async let variantExists = Self.hasChineseSubtitleVariant(code: normalized, language: language)
         let html = try await fetchHTMLWithFallback(path: "/\(language)/\(normalized)")
         if Self.isChallengeHTML(html) { throw MissAVError.challenge }
-        let parsed = MissAVParse.parseDetail(html: html, code: normalized)
+        var parsed = MissAVParse.parseDetail(html: html, code: normalized)
         guard !parsed.title.isEmpty || !parsed.actress.isEmpty || !parsed.genres.isEmpty || parsed.streamFound
         else { throw MissAVError.empty }
+        parsed.isChineseSubtitleVersion = isChineseVersion
+        parsed.hasChineseSubtitle = isChineseVersion ? false : await variantExists
         return parsed
+    }
+
+    /// 中文字幕版探测：详情页 GET /en/<编号>-chinese-subtitle，200 即有、404 即无。
+    /// 站方没有字幕文件 / 字幕流（m3u8 里 CLOSED-CAPTIONS=NONE，详情页 0 个 <track>、
+    /// 0 个 .vtt），中文字幕只存在于这个内嵌字幕的独立版本里，所以只能这样探测。
+    /// 只做一次直接 GET，不走 WebView 兜底；403/超时/断网都当作没有（失败闭合）。
+    static func hasChineseSubtitleVariant(code: String, language: String = "en") async -> Bool {
+        guard !code.hasSuffix("-chinese-subtitle") else { return false }
+        guard let url = URL(string: "https://\(hosts[0])/\(language)/\(code)-chinese-subtitle") else { return false }
+        var request = URLRequest(url: url)
+        request.setValue(iPhoneUA, forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 10
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse else { return false }
+        return http.statusCode == 200
     }
 
     func search(keyword: String) async throws -> SearchResponse {
@@ -887,7 +1063,8 @@ actor MissAVClient {
 
     /// Recombee 通用 POST：签名 URL + JSON body，返回顶层 JSON 字典。
     /// 非 200 按 HTTP 错误抛，调用方决定回退还是报错。
-    private func recombeePOST(path: String, body: [String: Any], timeout: TimeInterval = 30) async throws -> [String: Any] {
+    /// 静态方法：首页并行拉多个节时任务组里直接调，不抓 actor 的 self。
+    private static func recombeePOST(path: String, body: [String: Any], timeout: TimeInterval = 30) async throws -> [String: Any] {
         guard !Self.recombeePublicToken.isEmpty else { throw MissAVError.searchFailed }
         let ts = Int(Date().timeIntervalSince1970)
         let unsigned = "/\(Self.recombeeDatabase)\(path)?frontend_timestamp=\(ts)"
@@ -915,7 +1092,7 @@ actor MissAVClient {
 
     /// RecommendItemsToUser 的 body：站方首页的 recommendItemsToUserSettings
     /// 原样照搬（returnProperties + includedProperties + logic 只在推荐节带）。
-    private func recommendItemsBody(scenario: String, count: Int, filter: String?, withLogic: Bool) -> [String: Any] {
+    private static func recommendItemsBody(scenario: String, count: Int, filter: String?, withLogic: Bool) -> [String: Any] {
         var body: [String: Any] = [
             "count": count,
             "scenario": scenario,
@@ -961,10 +1138,14 @@ actor MissAVClient {
         let dm = values?["dm"] as? Int ?? 0
         let detailPath = dm > 0 ? "/dm\(dm)/en/\(normalized)" : "/en/\(normalized)"
         let uncensored = leak || (values?["is_uncensored_leak"] as? Bool ?? false)
+        // 中字标记：Recombee 的 has_chinese_subtitle 字段，或编号本身就是中字版。
+        let isChineseVersion = normalized.hasSuffix("-chinese-subtitle")
+        let hasChineseSubtitle = isChineseVersion || (values?["has_chinese_subtitle"] as? Bool ?? false)
         return VideoCard(
             id: id, code: id.uppercased(), title: title,
             cover: "https://d-surrit.mrstcdn.store/\(normalized)/cover-t.jpg",
-            duration: duration, uncensored: uncensored, detailPath: detailPath
+            duration: duration, uncensored: uncensored, detailPath: detailPath,
+            hasChineseSubtitle: hasChineseSubtitle
         )
     }
 
@@ -982,11 +1163,13 @@ actor MissAVClient {
 
     /// 首页走 Recombee：先拿 3 个分区，再拿推荐节 + 每个分区的 12 条。
     /// 分区接口失败不直接抛（推荐节还能出）；最后一个节都没有才抛 empty。
+    /// 推荐节 + 各分区并行拉：之前是串行，冷启动光分区就要 12.9 秒，
+    /// 再串行拉 4 个节要 20–40 秒；并行后总耗时约等于最慢的一路。
     private func homeViaRecombee(language: String = "en") async throws -> HomeResponse {
         let userId = Self.recombeeUserId
         var segmentIds: [String] = []
         do {
-            let segJson = try await recombeePOST(
+            let segJson = try await Self.recombeePOST(
                 path: "/recomms/users/\(userId)/item-segments/",
                 body: ["count": 3, "scenario": "mobile-home-segments", "cascadeCreate": true],
                 timeout: 30
@@ -998,25 +1181,25 @@ actor MissAVClient {
             // 分区拿不到就只出推荐节，不直接报空
             segmentIds = []
         }
+        let fetched: [Int: [VideoCard]] = await withTaskGroup(of: (Int, [VideoCard]).self, returning: [Int: [VideoCard]].self) { group in
+            group.addTask {
+                (-1, await Self.fetchHomeSection(userId: userId, scenario: "mobile-home-recommended", filter: nil, withLogic: true, timeout: 30))
+            }
+            for (idx, genre) in segmentIds.enumerated() {
+                group.addTask {
+                    (idx, await Self.fetchHomeSection(userId: userId, scenario: "mobile-home-segment-items", filter: "\"\(genre)\" in 'genres'", withLogic: false, timeout: 20))
+                }
+            }
+            var out: [Int: [VideoCard]] = [:]
+            for await (idx, cards) in group { out[idx] = cards }
+            return out
+        }
         var sections: [HomeSection] = []
-        let recJson = try await recombeePOST(
-            path: "/recomms/users/\(userId)/items/",
-            body: recommendItemsBody(scenario: "mobile-home-recommended", count: 12, filter: nil, withLogic: true),
-            timeout: 30
-        )
-        let recCards = Self.cardsFromRecomms(recJson)
-        if !recCards.isEmpty {
+        if let recCards = fetched[-1], !recCards.isEmpty {
             sections.append(HomeSection(title: "Recommended for you", items: recCards))
         }
-        for genre in segmentIds {
-            let filter = "\"\(genre)\" in 'genres'"
-            guard let json = try? await recombeePOST(
-                path: "/recomms/users/\(userId)/items/",
-                body: recommendItemsBody(scenario: "mobile-home-segment-items", count: 12, filter: filter, withLogic: false),
-                timeout: 20
-            ) else { continue }
-            let cards = Self.cardsFromRecomms(json)
-            if !cards.isEmpty {
+        for (idx, genre) in segmentIds.enumerated() {
+            if let cards = fetched[idx], !cards.isEmpty {
                 sections.append(HomeSection(title: genre, items: cards))
             }
         }
@@ -1024,10 +1207,20 @@ actor MissAVClient {
         return HomeResponse(sections: sections)
     }
 
+    /// 首页一节：失败返回空数组，由调用方跳过，不抛错。
+    private static func fetchHomeSection(userId: String, scenario: String, filter: String?, withLogic: Bool, timeout: TimeInterval) async -> [VideoCard] {
+        guard let json = try? await Self.recombeePOST(
+            path: "/recomms/users/\(userId)/items/",
+            body: Self.recommendItemsBody(scenario: scenario, count: 12, filter: filter, withLogic: withLogic),
+            timeout: timeout
+        ) else { return [] }
+        return Self.cardsFromRecomms(json)
+    }
+
     /// Recombee 返回的 id 列表转卡片。标题 / 封面只取 returnProperties 里
     /// 有的值，取不到就用编号大写当标题、封面留空，不编造。
     private func searchViaRecombee(keyword: String, count: Int = 24) async throws -> [VideoCard] {
-        let json = try await recombeePOST(
+        let json = try await Self.recombeePOST(
             path: "/search/users/\(Self.recombeeUserId)/items/",
             body: [
                 "searchQuery": keyword,
