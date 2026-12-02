@@ -14,6 +14,9 @@ struct VideoCard: Identifiable, Codable, Hashable {
     var duration: String
     var uncensored: Bool
     var detailPath: String
+    /// 有中文字幕：本身就是中字版（编号带 -chinese-subtitle），
+    /// 或 Recombee 的 has_chinese_subtitle 为 true（另有中字版可切）。
+    var hasChineseSubtitle: Bool
 
     init(
         id: String,
@@ -22,7 +25,8 @@ struct VideoCard: Identifiable, Codable, Hashable {
         cover: String = "",
         duration: String = "",
         uncensored: Bool = false,
-        detailPath: String = ""
+        detailPath: String = "",
+        hasChineseSubtitle: Bool = false
     ) {
         self.id = id
         self.code = code.isEmpty ? id.uppercased() : code
@@ -31,10 +35,11 @@ struct VideoCard: Identifiable, Codable, Hashable {
         self.duration = duration
         self.uncensored = uncensored
         self.detailPath = detailPath.isEmpty ? "/en/\(id)" : detailPath
+        self.hasChineseSubtitle = hasChineseSubtitle
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, code, title, cover, duration, uncensored, detailPath
+        case id, code, title, cover, duration, uncensored, detailPath, hasChineseSubtitle
     }
 
     init(from decoder: Decoder) throws {
@@ -46,6 +51,7 @@ struct VideoCard: Identifiable, Codable, Hashable {
         duration = try c.decodeIfPresent(String.self, forKey: .duration) ?? ""
         uncensored = try c.decodeIfPresent(Bool.self, forKey: .uncensored) ?? false
         detailPath = try c.decodeIfPresent(String.self, forKey: .detailPath) ?? "/en/\(id)"
+        hasChineseSubtitle = try c.decodeIfPresent(Bool.self, forKey: .hasChineseSubtitle) ?? false
     }
 }
 
@@ -73,11 +79,17 @@ struct VideoDetail: Identifiable, Codable, Hashable {
     var label: String
     var streamURL: String?
     var streamFound: Bool
+    /// 存在可切换的中文字幕版（编号 + "-chinese-subtitle" 的独立条目，
+    /// 站方内嵌中文字幕的另外一个版本，不是字幕文件）。
+    var hasChineseSubtitle: Bool
+    /// 当前详情本身就是中文字幕版（编号带 -chinese-subtitle 后缀）。
+    var isChineseSubtitleVersion: Bool
 
     var card: VideoCard {
         VideoCard(
             id: id, code: code, title: title, cover: cover,
-            duration: duration, uncensored: uncensored, detailPath: detailPath
+            duration: duration, uncensored: uncensored, detailPath: detailPath,
+            hasChineseSubtitle: hasChineseSubtitle || isChineseSubtitleVersion
         )
     }
 
@@ -97,7 +109,9 @@ struct VideoDetail: Identifiable, Codable, Hashable {
         director: String = "",
         label: String = "",
         streamURL: String? = nil,
-        streamFound: Bool = false
+        streamFound: Bool = false,
+        hasChineseSubtitle: Bool = false,
+        isChineseSubtitleVersion: Bool = false
     ) {
         self.id = id
         self.code = code.isEmpty ? id.uppercased() : code
@@ -115,6 +129,8 @@ struct VideoDetail: Identifiable, Codable, Hashable {
         self.label = label
         self.streamURL = streamURL
         self.streamFound = streamFound
+        self.hasChineseSubtitle = hasChineseSubtitle
+        self.isChineseSubtitleVersion = isChineseSubtitleVersion
     }
 
     init(
@@ -134,14 +150,16 @@ struct VideoDetail: Identifiable, Codable, Hashable {
             duration: card.duration, uncensored: card.uncensored, detailPath: card.detailPath,
             releaseDate: releaseDate, actress: actress, genres: genres,
             series: series, maker: maker, director: director, label: label,
-            streamURL: streamURL, streamFound: streamFound
+            streamURL: streamURL, streamFound: streamFound,
+            hasChineseSubtitle: card.hasChineseSubtitle,
+            isChineseSubtitleVersion: card.id.hasSuffix("-chinese-subtitle")
         )
     }
 
     enum CodingKeys: String, CodingKey {
         case id, code, title, cover, duration, uncensored, detailPath,
              releaseDate, actress, genres, series, maker, director, label,
-             streamURL, streamFound
+             streamURL, streamFound, hasChineseSubtitle, isChineseSubtitleVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -162,6 +180,8 @@ struct VideoDetail: Identifiable, Codable, Hashable {
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
         streamURL = try c.decodeIfPresent(String.self, forKey: .streamURL)
         streamFound = try c.decodeIfPresent(Bool.self, forKey: .streamFound) ?? (streamURL != nil)
+        hasChineseSubtitle = try c.decodeIfPresent(Bool.self, forKey: .hasChineseSubtitle) ?? false
+        isChineseSubtitleVersion = try c.decodeIfPresent(Bool.self, forKey: .isChineseSubtitleVersion) ?? false
     }
 }
 
