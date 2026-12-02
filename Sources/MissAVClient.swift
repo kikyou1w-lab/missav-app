@@ -768,6 +768,13 @@ actor MissAVClient {
     // MARK: 4 个接口
 
     func home(language: String = "en") async throws -> HomeResponse {
+        // 首选 Recombee：首页内容来自 Recombee 接口，原始 HTML 是空壳，
+        // 解析 HTML 拿不到卡片。Recombee 失败才回退到旧的 HTML 解析。
+        do {
+            return try await homeViaRecombee(language: language)
+        } catch {
+            // 回退：下面 HTML 路径失败时抛它自己的错
+        }
         let html = try await fetchHTMLWithFallback(path: "/\(language)")
         // 纵深防御：挑战页 HTML 绝不能进解析，否则又报“数据为空”
         if Self.isChallengeHTML(html) { throw MissAVError.challenge }
@@ -837,16 +844,40 @@ actor MissAVClient {
         throw MissAVError.searchFailed
     }
 
-    // MARK: Recombee 搜索（匿名 id + HMAC-SHA1 签名 POST）
+    // MARK: Recombee（首页 + 搜索，匿名 id + HMAC-SHA1 签名 POST）
+    //
+    // 站方前端就是这么拿首页的：window.recombeeClient =
+    //   new ApiClient("missav-default", <公开前端 token>,
+    //                 { baseUri: "client-rapi-missav.missav.media" })
+    // 注意三点，缺一不可（2026-12-02 服务器 curl 实测）：
+    //   1. 域名必须是自定义的 client-rapi-missav.missav.media，
+    //      通用域名 client-rapi.recombee.com 回 404（数据库在 us-west 区）、
+    //      client-rapi-us-west.recombee.com 回 403（Database is not allowed
+    //      on this URL）；
+    //   2. URL 要按 JS 客户端签名：/{db}{path}?frontend_timestamp={unix}
+    //      再加 HMAC-SHA1(token, 该串) 的 frontend_sign；
+    //   3. 首页先调 RecommendItemSegmentsToUser 拿 3 个分区（scenario
+    //      mobile-home-segments），再按分区调 RecommendItemsToUser
+    //      （mobile-home-recommended / mobile-home-segment-items）。
+    // 实测：segments 200（3 个分区）、items 200（12 条，含 title_en /
+    // duration / dm / has_chinese_subtitle / is_uncensored_leak），
+    // 封面按 https://d-surrit.mrstcdn.store/{编号}/cover-t.jpg 拼，
+    // 详情链接按 dm ? /dm{dm}/en/{编号} : /en/{编号} 拼。
+    // token 是站方前端公开带的（app.*.js 里明文），不是密钥。
 
-    static let recombeeHost = "client-rapi-missav.recombee.com"
+    static let recombeeHost = "client-rapi-missav.missav.media"
     static let recombeeDatabase = "missav-default"
+    static let recombeePublicToken = "Ikkg568nlM51RHvldlPvc2GzZPE9R4XGzaH9Qj4zK9npbbbTly1gj9K4mgRn0QlV"
 
-    /// 站方公开前端 token（unofficial-api-for-missav 库里的 PUBLIC_TOKEN）。
-    /// 注意：本机工具输出里该值被打码，拿不到原文，这里留空占位——
-    /// 为空时 searchViaRecombee 直接失败、search 走编号直查，不编造 token。
-    /// 填入真实 token 后 Recombee 搜索即生效。
-    static let recombeePublicToken = ""
+    /// 站方用的匿名 id：Cookie 里的 user_uuid，一个随机 UUID，存下来复用，
+    /// 和站方行为一致（365 天有效）；每次随机换 id 会丢掉个性化推荐。
+    private static var recombeeUserId: String {
+        let key = "missav.recombee.userId.v1"
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
+        let id = UUID().uuidString.lowercased()
+        UserDefaults.standard.set(id, forKey: key)
+        return id
+    }
 
     private static func hmacSHA1Hex(key: String, message: String) -> String {
         let symmetricKey = SymmetricKey(data: Data(key.utf8))
@@ -854,12 +885,10 @@ actor MissAVClient {
         return Data(code).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Recombee 返回的 id 列表转卡片。标题 / 封面只取 returnProperties 里
-    /// 有的值，取不到就用编号大写当标题、封面留空，不编造。
-    private func searchViaRecombee(keyword: String, count: Int = 24) async throws -> [VideoCard] {
+    /// Recombee 通用 POST：签名 URL + JSON body，返回顶层 JSON 字典。
+    /// 非 200 按 HTTP 错误抛，调用方决定回退还是报错。
+    private func recombeePOST(path: String, body: [String: Any], timeout: TimeInterval = 30) async throws -> [String: Any] {
         guard !Self.recombeePublicToken.isEmpty else { throw MissAVError.searchFailed }
-        let userId = "anon_" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16))
-        let path = "/search/users/\(userId)/items/"
         let ts = Int(Date().timeIntervalSince1970)
         let unsigned = "/\(Self.recombeeDatabase)\(path)?frontend_timestamp=\(ts)"
         let sig = Self.hmacSHA1Hex(key: Self.recombeePublicToken, message: unsigned)
@@ -870,40 +899,144 @@ actor MissAVClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("https://missav.ws", forHTTPHeaderField: "Origin")
-        request.setValue("https://missav.ws/", forHTTPHeaderField: "Referer")
-        request.timeoutInterval = 15
-        let body: [String: Any] = [
-            "searchQuery": keyword,
-            "count": count,
-            "cascadeCreate": true,
-            "returnProperties": true,
-        ]
+        request.setValue("https://missav.media", forHTTPHeaderField: "Origin")
+        request.setValue("https://missav.media/en", forHTTPHeaderField: "Referer")
+        request.timeoutInterval = timeout
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
             throw MissAVError.http((response as? HTTPURLResponse)?.statusCode ?? -1)
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let recomms = json["recomms"] as? [[String: Any]]
-        else { throw MissAVError.searchFailed }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MissAVError.searchFailed
+        }
+        return json
+    }
+
+    /// RecommendItemsToUser 的 body：站方首页的 recommendItemsToUserSettings
+    /// 原样照搬（returnProperties + includedProperties + logic 只在推荐节带）。
+    private func recommendItemsBody(scenario: String, count: Int, filter: String?, withLogic: Bool) -> [String: Any] {
+        var body: [String: Any] = [
+            "count": count,
+            "scenario": scenario,
+            "returnProperties": true,
+            "includedProperties": [
+                "title_en", "duration", "has_chinese_subtitle",
+                "has_english_subtitle", "is_uncensored_leak", "dm",
+            ],
+            "cascadeCreate": true,
+        ]
+        if let filter { body["filter"] = filter }
+        if withLogic {
+            body["logic"] = [
+                "name": "missav:personal",
+                "settings": ["spotlightVideoIds": []],
+            ]
+        }
+        return body
+    }
+
+    /// Recombee 一条 recomm 转卡片：id 是编号（含 -uncensored-leak 这类
+    /// 变体后缀时 id 取基础编号，detailPath 用原始编号拼，站方就是这么拼的）；
+    /// 标题是“编号大写 + title_en”（站方 generateFullItemTitle 同款）；
+    /// 封面按 d-surrit CDN 拼 cover-t.jpg；时长是秒数，转 H:MM:SS。
+    private static func cardFromRecomm(_ item: [String: Any]) -> VideoCard? {
+        guard let rawId = item["id"] as? String else { return nil }
+        let normalized = MissAVParse.normalizeCode(rawId)
+        guard !normalized.isEmpty else { return nil }
+        let (id, leak) = MissAVParse.baseCode(normalized)
+        guard !id.isEmpty else { return nil }
+        let values = item["values"] as? [String: Any]
+        let titleText = (values?["title_en"] as? String).flatMap { MissAVText.clean($0).nonEmpty }
+            ?? (values?["title"] as? String).flatMap { MissAVText.clean($0).nonEmpty }
+            ?? ""
+        guard !titleText.isEmpty, !MissAVAdFilter.isPromo(titleText) else { return nil }
+        let title = "\(id.uppercased()) \(titleText)"
+        var duration = ""
+        if let sec = values?["duration"] as? Int, sec > 0 {
+            duration = MissAVText.formatSeconds(sec)
+        } else if let sec = values?["duration"] as? Double, sec > 0 {
+            duration = MissAVText.formatSeconds(Int(sec))
+        }
+        let dm = values?["dm"] as? Int ?? 0
+        let detailPath = dm > 0 ? "/dm\(dm)/en/\(normalized)" : "/en/\(normalized)"
+        let uncensored = leak || (values?["is_uncensored_leak"] as? Bool ?? false)
+        return VideoCard(
+            id: id, code: id.uppercased(), title: title,
+            cover: "https://d-surrit.mrstcdn.store/\(normalized)/cover-t.jpg",
+            duration: duration, uncensored: uncensored, detailPath: detailPath
+        )
+    }
+
+    private static func cardsFromRecomms(_ json: [String: Any]) -> [VideoCard] {
+        guard let recomms = json["recomms"] as? [[String: Any]] else { return [] }
         var out: [VideoCard] = []
         var seen = Set<String>()
         for item in recomms {
-            guard let rawId = item["id"] as? String else { continue }
-            let (id, _) = MissAVParse.baseCode(MissAVParse.normalizeCode(rawId))
-            guard !id.isEmpty, !seen.contains(id) else { continue }
-            seen.insert(id)
-            let values = item["values"] as? [String: Any]
-            let title = (values?["title"] as? String).flatMap { MissAVText.clean($0).nonEmpty }
-                ?? id.uppercased()
-            let cover = MissAVText.normalizeHTTPS(
-                (values?["thumbnail"] as? String)
-                    ?? (values?["image"] as? String)
-                    ?? (values?["og:image"] as? String)
-            )
-            out.append(VideoCard(id: id, code: id.uppercased(), title: title, cover: cover, detailPath: "/en/\(id)"))
+            guard let card = cardFromRecomm(item), !seen.contains(card.id) else { continue }
+            seen.insert(card.id)
+            out.append(card)
         }
         return out
+    }
+
+    /// 首页走 Recombee：先拿 3 个分区，再拿推荐节 + 每个分区的 12 条。
+    /// 分区接口失败不直接抛（推荐节还能出）；最后一个节都没有才抛 empty。
+    private func homeViaRecombee(language: String = "en") async throws -> HomeResponse {
+        let userId = Self.recombeeUserId
+        var segmentIds: [String] = []
+        do {
+            let segJson = try await recombeePOST(
+                path: "/recomms/users/\(userId)/item-segments/",
+                body: ["count": 3, "scenario": "mobile-home-segments", "cascadeCreate": true],
+                timeout: 30
+            )
+            if let recomms = segJson["recomms"] as? [[String: Any]] {
+                segmentIds = recomms.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
+            }
+        } catch {
+            // 分区拿不到就只出推荐节，不直接报空
+            segmentIds = []
+        }
+        var sections: [HomeSection] = []
+        let recJson = try await recombeePOST(
+            path: "/recomms/users/\(userId)/items/",
+            body: recommendItemsBody(scenario: "mobile-home-recommended", count: 12, filter: nil, withLogic: true),
+            timeout: 30
+        )
+        let recCards = Self.cardsFromRecomms(recJson)
+        if !recCards.isEmpty {
+            sections.append(HomeSection(title: "Recommended for you", items: recCards))
+        }
+        for genre in segmentIds {
+            let filter = "\"\(genre)\" in 'genres'"
+            guard let json = try? await recombeePOST(
+                path: "/recomms/users/\(userId)/items/",
+                body: recommendItemsBody(scenario: "mobile-home-segment-items", count: 12, filter: filter, withLogic: false),
+                timeout: 20
+            ) else { continue }
+            let cards = Self.cardsFromRecomms(json)
+            if !cards.isEmpty {
+                sections.append(HomeSection(title: genre, items: cards))
+            }
+        }
+        guard !sections.isEmpty else { throw MissAVError.empty }
+        return HomeResponse(sections: sections)
+    }
+
+    /// Recombee 返回的 id 列表转卡片。标题 / 封面只取 returnProperties 里
+    /// 有的值，取不到就用编号大写当标题、封面留空，不编造。
+    private func searchViaRecombee(keyword: String, count: Int = 24) async throws -> [VideoCard] {
+        let json = try await recombeePOST(
+            path: "/search/users/\(Self.recombeeUserId)/items/",
+            body: [
+                "searchQuery": keyword,
+                "count": count,
+                "cascadeCreate": true,
+                "returnProperties": true,
+            ],
+            timeout: 20
+        )
+        return Self.cardsFromRecomms(json)
     }
 }

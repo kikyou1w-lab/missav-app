@@ -30,8 +30,12 @@ final class WebViewHTMLFetcher: NSObject, WKNavigationDelegate {
     /// 两次检查之间隔多久
     static let pollIntervalNanoseconds: UInt64 = 1_500_000_000
 
-    /// 连续几次看到“已加载完、不是挑战页、但没卡片”才判空
-    static let settledEmptyChecks = 3
+    /// 连续几次看到“已加载完、不是挑战页、但没卡片”才判空。
+    /// #6 之前是 3 次 × 1.5 秒 = 4.5 秒就判空，还在加载中也计数，
+    /// 挑战 JS / Alpine 渲染还没跑完就被判空并 stopLoading 掐断，
+    /// 用户一点重试就立刻看到“数据为空”。现在加载中不计数，
+    /// 加载完成且无卡片连续 10 次（约 15 秒）才判空。
+    static let settledEmptyChecks = 10
 
     private lazy var webView: WKWebView = {
         let config = WKWebViewConfiguration()
@@ -81,6 +85,9 @@ final class WebViewHTMLFetcher: NSObject, WKNavigationDelegate {
     /// 不是挑战页、但没卡片，连续几次都这样才判空。
     private func checkOnce() async {
         guard !finished else { return }
+        // 还在加载中不计数：页面没跑完时 HTML 里没卡片是正常的，
+        // 计数会把“没加载完”误判成“加载完没数据”。
+        guard !webView.isLoading else { emptyChecks = 0; return }
         guard let html = try? await currentHTML() else { return }
         if MissAVClient.isContentHTML(html) {
             finish(with: .success(html))
