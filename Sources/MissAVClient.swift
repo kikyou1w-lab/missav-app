@@ -844,7 +844,9 @@ actor MissAVClient {
         var request = URLRequest(url: url)
         request.setValue(Self.iPhoneUA, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 15
+        // 单域名 10 秒：服务器实测直连 200 一般 0.6–1.4 秒，10 秒已有 7 倍余量；
+        // 15 秒时全域名失败要等 75 秒才进 WebView 兜底，是“有时候很慢”的一半。
+        request.timeoutInterval = 10
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw MissAVError.http(-1) }
         if http.statusCode == 403 { throw MissAVError.challenge }
@@ -868,8 +870,10 @@ actor MissAVClient {
                 return html
             } catch {
                 lastError = error
-                // 挑战页是站方拦当前出口，换域名也大概率一样，但仍按序试完再报
-                if let e = error as? MissAVError, e.isChallenge, attempt == Self.hosts.count - 1 {
+                // 挑战页是站方拦当前出口：missav.ai/.ws/.123 直连本来就全是
+                // 403，换域名也大概率一样。两个域名都挑战就别再挨个试了，
+                // 直接进 WebView 兜底；超时等非挑战错误仍按序试完。
+                if let e = error as? MissAVError, e.isChallenge, attempt >= 1 {
                     throw MissAVError.challenge
                 }
             }
@@ -886,7 +890,10 @@ actor MissAVClient {
     func fetchHTMLViaWebView(path: String) async throws -> String {
         let p = path.hasPrefix("/") ? path : "/" + path
         var lastError: Error = MissAVError.challenge
-        for attempt in 0..<Self.hosts.count {
+        // WebView 一家最长 60 秒才超时：5 家按序试完最坏 5 分钟才报错，
+        // 是“有时候很慢”的另一半。只试前 3 家（hostIndex 排在前面的
+        // 就是上次成功的域名，missav.media/.fans 通常第一家就过）。
+        for attempt in 0..<min(3, Self.hosts.count) {
             let host = Self.hosts[(hostIndex + attempt) % Self.hosts.count]
             guard let url = URL(string: "https://\(host)\(p)") else { continue }
             do {
@@ -926,7 +933,9 @@ actor MissAVClient {
         // 首选 Recombee：首页内容来自 Recombee 接口，原始 HTML 是空壳，
         // 解析 HTML 拿不到卡片。Recombee 失败才回退到旧的 HTML 解析。
         do {
-            return try await homeViaRecombee(language: language)
+            let fresh = try await homeViaRecombee(language: language)
+            Self.saveCachedHome(fresh)
+            return fresh
         } catch {
             // 回退：下面 HTML 路径失败时抛它自己的错
         }
@@ -935,7 +944,39 @@ actor MissAVClient {
         if Self.isChallengeHTML(html) { throw MissAVError.challenge }
         let parsed = MissAVParse.parseHome(html: html)
         guard !parsed.isEmpty else { throw MissAVError.empty }
+        Self.saveCachedHome(parsed)
         return parsed
+    }
+
+    // MARK: - 首页磁盘缓存（先显示旧的、后台再刷新）
+
+    /// 首页上次成功的结果，30 分钟内有效：冷启动（Recombee 分区接口
+    /// 首次曾要 12.9 秒）不再白屏等，HomeView 先拿它顶上、后台静默刷新。
+    /// 只存卡片（标题/封面/时长），不存播放地址；过期或解析失败就当没有。
+    private static let homeCacheMaxAge: TimeInterval = 30 * 60
+
+    private struct CachedHome: Codable {
+        var savedAt: Date
+        var home: HomeResponse
+    }
+
+    private static var homeCacheURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        return caches.appendingPathComponent("missav-home.json")
+    }
+
+    private static func saveCachedHome(_ home: HomeResponse) {
+        guard !home.isEmpty else { return }
+        guard let data = try? JSONEncoder().encode(CachedHome(savedAt: Date(), home: home)) else { return }
+        try? data.write(to: homeCacheURL, options: .atomic)
+    }
+
+    static func loadCachedHome() -> HomeResponse? {
+        guard let data = try? Data(contentsOf: homeCacheURL),
+              let cached = try? JSONDecoder().decode(CachedHome.self, from: data),
+              Date().timeIntervalSince(cached.savedAt) < homeCacheMaxAge,
+              !cached.home.isEmpty else { return nil }
+        return cached.home
     }
 
     func list(path: String, page: Int = 1) async throws -> ListResponse {
@@ -954,36 +995,57 @@ actor MissAVClient {
         return ListResponse(list: items, page: page, hasMore: hasMore)
     }
 
-    func detail(code: String, language: String = "en") async throws -> VideoDetail {
+    /// probeChineseSubtitle=false 时跳过中字探测：详情页只抓一次原版就
+    /// 返回，调用方（VideoDetailView）先渲染原版画面，中字版在后台再
+    /// 探测、回来再悄悄换地址。探测本身要再花一次 GET（404 也要约 1.2 秒），
+    /// 以前它串行挡在详情渲染前面，是点进详情页慢的主因之一。
+    /// 默认 true：搜索直查等调用方仍要一次拿到完整详情。
+    func detail(code: String, language: String = "en", probeChineseSubtitle: Bool = true) async throws -> VideoDetail {
         let normalized = MissAVParse.normalizeCode(code)
         guard !normalized.isEmpty else { throw MissAVError.badURL }
-        // 中字版探测和主详情并行跑：中字版是独立条目（编号 + "-chinese-subtitle"），
-        // 200 即存在、404 即没有；探测失败一律当没有，原版照常播，不卡详情加载。
+        // 中字版探测必须在原版详情之后跑：要拿原版 streamURL 和中字版的比对。
+        // 只判 200 是错的——2026-12-02 服务器实测 FC2-PPV-5013872：中字版详情页
+        // GET 回 200，但页面里 dvd_id 仍是原编号，解出的播放地址和原版完全一样，
+        // 主列表三档全是 CLOSED-CAPTIONS=NONE、无字幕流。站方对无中字版的片也会
+        // 回 200 壳子、给原版流（不存在的编号才回 404）。探测失败一律当没有，
+        // 原版照常播，不卡详情加载。
         let isChineseVersion = normalized.hasSuffix("-chinese-subtitle")
-        async let variantExists = Self.hasChineseSubtitleVariant(code: normalized, language: language)
         let html = try await fetchHTMLWithFallback(path: "/\(language)/\(normalized)")
         if Self.isChallengeHTML(html) { throw MissAVError.challenge }
         var parsed = MissAVParse.parseDetail(html: html, code: normalized)
         guard !parsed.title.isEmpty || !parsed.actress.isEmpty || !parsed.genres.isEmpty || parsed.streamFound
         else { throw MissAVError.empty }
         parsed.isChineseSubtitleVersion = isChineseVersion
-        parsed.hasChineseSubtitle = isChineseVersion ? false : await variantExists
+        parsed.hasChineseSubtitle = isChineseVersion ? false : (probeChineseSubtitle
+            ? await Self.hasChineseSubtitleVariant(
+                code: normalized, language: language, originalStreamURL: parsed.streamURL)
+            : false)
         return parsed
     }
 
-    /// 中文字幕版探测：详情页 GET /en/<编号>-chinese-subtitle，200 即有、404 即无。
+    /// 中文字幕版探测：详情页 GET /en/<编号>-chinese-subtitle，200 还不够，
+    /// 必须把页里提到的 streamURL（extractStreamURL）和原版的比对：
+    /// 地址一样（或中字版提不到地址）就判为无；只有地址不同且能拿到才判为有。
     /// 站方没有字幕文件 / 字幕流（m3u8 里 CLOSED-CAPTIONS=NONE，详情页 0 个 <track>、
     /// 0 个 .vtt），中文字幕只存在于这个内嵌字幕的独立版本里，所以只能这样探测。
     /// 只做一次直接 GET，不走 WebView 兜底；403/超时/断网都当作没有（失败闭合）。
-    static func hasChineseSubtitleVariant(code: String, language: String = "en") async -> Bool {
+    static func hasChineseSubtitleVariant(code: String, language: String = "en", originalStreamURL: String? = nil) async -> Bool {
         guard !code.hasSuffix("-chinese-subtitle") else { return false }
         guard let url = URL(string: "https://\(hosts[0])/\(language)/\(code)-chinese-subtitle") else { return false }
         var request = URLRequest(url: url)
         request.setValue(iPhoneUA, forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 10
-        guard let (_, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse else { return false }
-        return http.statusCode == 200
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let html = String(data: data, encoding: .utf8),
+              let variantURL = extractStreamURL(html)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !variantURL.isEmpty
+        else { return false }
+        // 中字版给的还是原版流：站方回的 200 壳子，不是真的中字版。
+        if let original = originalStreamURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !original.isEmpty, variantURL == original { return false }
+        return true
     }
 
     func search(keyword: String) async throws -> SearchResponse {
@@ -1167,23 +1229,23 @@ actor MissAVClient {
     /// 再串行拉 4 个节要 20–40 秒；并行后总耗时约等于最慢的一路。
     private func homeViaRecombee(language: String = "en") async throws -> HomeResponse {
         let userId = Self.recombeeUserId
+        // 分区接口和推荐节并行跑：以前先等分区（暖 0.9 秒、冷启动曾 12.9 秒）
+        // 再拉各节，总耗时是两者相加；现在总耗时约等于最慢的一路。
+        // 分区失败仍只出推荐节，不直接报空。
+        async let segmentsJson = try? Self.recombeePOST(
+            path: "/recomms/users/\(userId)/item-segments/",
+            body: ["count": 3, "scenario": "mobile-home-segments", "cascadeCreate": true],
+            timeout: 30
+        )
+        async let recommendedCards = Self.fetchHomeSection(
+            userId: userId, scenario: "mobile-home-recommended", filter: nil, withLogic: true, timeout: 30)
         var segmentIds: [String] = []
-        do {
-            let segJson = try await Self.recombeePOST(
-                path: "/recomms/users/\(userId)/item-segments/",
-                body: ["count": 3, "scenario": "mobile-home-segments", "cascadeCreate": true],
-                timeout: 30
-            )
-            if let recomms = segJson["recomms"] as? [[String: Any]] {
-                segmentIds = recomms.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
-            }
-        } catch {
-            // 分区拿不到就只出推荐节，不直接报空
-            segmentIds = []
+        if let recomms = (await segmentsJson)?["recomms"] as? [[String: Any]] {
+            segmentIds = recomms.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
         }
         let fetched: [Int: [VideoCard]] = await withTaskGroup(of: (Int, [VideoCard]).self, returning: [Int: [VideoCard]].self) { group in
             group.addTask {
-                (-1, await Self.fetchHomeSection(userId: userId, scenario: "mobile-home-recommended", filter: nil, withLogic: true, timeout: 30))
+                (-1, await recommendedCards)
             }
             for (idx, genre) in segmentIds.enumerated() {
                 group.addTask {
