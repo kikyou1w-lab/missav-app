@@ -1,0 +1,941 @@
+import SwiftUI
+import AVKit
+import AVFoundation
+import MediaPlayer
+
+// MARK: - 播放器：HLS m3u8 走 AVURLAsset；无播放地址时不建播放器，只显示未拿到状态。
+//
+// 注意：
+// - 播放地址只用数据层解析出的 streamURL，不编假地址、不隐藏未拿到状态。
+// - 全屏要横屏：工程里需勾选横屏方向（Landscape Left / Right），否则转不过去。
+// - 画中画要生效：工程里需开 Background Modes -> Audio, AirPlay, and Picture in Picture。
+
+struct PlayerView: View {
+    var detail: VideoDetail
+    var startPosition: Double = 0
+    var autoplay: Bool = false
+    var onRetry: (() -> Void)?
+
+    @EnvironmentObject private var store: LibraryStore
+
+    @State private var player: AVPlayer?
+    @State private var layerHolder = PlayerLayerHolder()
+    @State private var isPlaying = false
+    @State private var didEnd = false
+    @State private var currentTime: Double = 0
+    @State private var duration: Double = 0
+    @State private var buffered: Double = 0
+    @State private var controlsVisible = true
+    @State private var hideTask: Task<Void, Never>?
+    @State private var hudTask: Task<Void, Never>?
+    @State private var hud: PlayerHUD?
+    @State private var rate: Float = 1
+    @State private var isFullscreen = false
+    @State private var fillMode = false
+    @State private var pipController: AVPictureInPictureController?
+    @State private var pipDelegate = PiPDelegate()
+    @State private var pipSupported = false
+    @State private var isPipActive = false
+    @State private var scrubbing = false
+    @State private var scrubValue: Double = 0
+    @State private var lastSavedAt = Date.distantPast
+    @State private var dragInProgress = false
+    @State private var dragStartBrightness: CGFloat = 0
+    @State private var dragStartVolume: Float = 0
+    /// 卡顿缓冲中（播放器在等数据，不是用户暂停）
+    @State private var isBuffering = false
+    /// 当前 item 加载失败（地址失效 / 网络断了），显示重试而不是一直转圈
+    @State private var playFailed = false
+    /// 重建播放器时从这里续播（失败重试 / 切中字版都不断位置）
+    @State private var resumePosition: Double?
+
+    var hasStream: Bool {
+        guard let url = detail.streamURL, !url.isEmpty else { return false }
+        return true
+    }
+
+    var displayTime: Double { scrubbing ? scrubValue : currentTime }
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if hasStream {
+                if let player {
+                    PlayerLayerView(player: player, holder: layerHolder)
+                    videoGestureArea
+                    if controlsVisible {
+                        topBar
+                        bottomControls
+                    }
+                    if !isPlaying && !didEnd {
+                        centerPlayButton
+                    }
+                    if didEnd {
+                        replayButton
+                    }
+                    if isBuffering && !didEnd && !playFailed {
+                        VStack(spacing: 8) {
+                            ProgressView()
+                                .tint(.white)
+                            Text("缓冲中…")
+                                .font(.caption)
+                                .foregroundColor(.white)
+                        }
+                    }
+                    if playFailed {
+                        VStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.title2)
+                                .foregroundColor(.white)
+                            Text("播放失败，请重试")
+                                .font(.subheadline)
+                                .foregroundColor(.white)
+                            Button("重试") { rebuildPlayer() }
+                                .buttonStyle(.bordered)
+                                .tint(.white)
+                        }
+                    }
+                    if let hud {
+                        PlayerHUDView(hud: hud)
+                            .allowsHitTesting(false)
+                    }
+                } else {
+                    ProgressView().tint(.white)
+                }
+            } else {
+                streamMissingView
+            }
+        }
+        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onAppear {
+            setupPlayerIfNeeded()
+            Task {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                setupPiP()
+            }
+        }
+        .onChange(of: detail.streamURL) { _, _ in
+            if player == nil {
+                setupPlayerIfNeeded()
+            } else if let urlString = detail.streamURL, !urlString.isEmpty {
+                switchStream(to: urlString)
+            }
+        }
+        .onChange(of: fillMode) { _, fill in
+            layerHolder.layer?.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        }
+        .onChange(of: isPlaying) { _, playing in
+            UIApplication.shared.isIdleTimerDisabled = playing
+        }
+        .task(id: player != nil) { await pollLoop() }
+        .onDisappear { saveAndTeardown() }
+        .fullScreenCover(isPresented: $isFullscreen) {
+            if let player {
+                FullscreenPlayerView(
+                    player: player,
+                    title: detail.title,
+                    duration: duration,
+                    onClose: { isFullscreen = false }
+                )
+            }
+        }
+    }
+
+    // MARK: - 手势区：轻点显隐、双击 ±10 秒、左右竖滑调亮度 / 音量
+
+    private var videoGestureArea: some View {
+        HStack(spacing: 0) {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture(count: 1) { toggleControls() }
+                .onTapGesture(count: 2) { seek(by: -10) }
+                .gesture(verticalDragGesture(isLeft: true))
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture(count: 1) { toggleControls() }
+                .onTapGesture(count: 2) { seek(by: 10) }
+                .gesture(verticalDragGesture(isLeft: false))
+        }
+    }
+
+    private func verticalDragGesture(isLeft: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 10)
+            .onChanged { value in
+                guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                if !dragInProgress {
+                    dragInProgress = true
+                    dragStartBrightness = UIScreen.main.brightness
+                    dragStartVolume = AVAudioSession.sharedInstance().outputVolume
+                }
+                let delta = -value.translation.height / 200
+                if isLeft {
+                    let newValue = min(max(dragStartBrightness + delta, 0), 1)
+                    UIScreen.main.brightness = newValue
+                    hud = PlayerHUD(icon: "sun.max.fill", text: "亮度 \(Int(newValue * 100))%")
+                } else {
+                    let newValue = min(max(dragStartVolume + Float(delta), 0), 1)
+                    setSystemVolume(newValue)
+                    hud = PlayerHUD(icon: "speaker.wave.3.fill", text: "音量 \(Int(newValue * 100))%")
+                }
+                showHUDTemporarily()
+            }
+            .onEnded { _ in dragInProgress = false }
+    }
+
+    private func setSystemVolume(_ value: Float) {
+        guard let slider = VolumeBridge.shared.slider else { return }
+        slider.value = value
+        slider.sendActions(for: .valueChanged)
+    }
+
+    private func showHUDTemporarily() {
+        hudTask?.cancel()
+        hudTask = Task {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            hud = nil
+        }
+    }
+
+    // MARK: - 顶部 / 底部控件
+
+    private var topBar: some View {
+        VStack {
+            HStack {
+                Text(detail.title)
+                    .font(.subheadline)
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Spacer()
+                Button { isFullscreen = true } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .foregroundColor(.white)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                LinearGradient(
+                    colors: [.black.opacity(0.6), .clear],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+            Spacer()
+        }
+    }
+
+    private var bottomControls: some View {
+        VStack(spacing: 4) {
+            Spacer()
+            VStack(spacing: 6) {
+                SeekBar(
+                    current: currentTime,
+                    buffered: buffered,
+                    duration: duration,
+                    scrubValue: scrubbing ? scrubValue : nil,
+                    onScrubChanged: { value in
+                        scrubbing = true
+                        scrubValue = value
+                    },
+                    onScrubEnded: { value in
+                        scrubbing = false
+                        scrubValue = 0
+                        seek(to: value)
+                    }
+                )
+                HStack(spacing: 14) {
+                    Button(action: togglePlay) {
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                            .foregroundColor(.white)
+                    }
+                    Button { seek(by: -10) } label: {
+                        Image(systemName: "gobackward.10").foregroundColor(.white)
+                    }
+                    Button { seek(by: 10) } label: {
+                        Image(systemName: "goforward.10").foregroundColor(.white)
+                    }
+                    Text("\(formatClockTime(displayTime)) / \(formatClockTime(duration))")
+                        .font(.caption2)
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    Menu {
+                        ForEach([0.5, 1.0, 1.25, 1.5, 2.0], id: \.self) { speed in
+                            Button(speed == 1.0 ? "正常 1x" : "\(speed)x") { setRate(Float(speed)) }
+                        }
+                    } label: {
+                        Text(rate == 1 ? "倍速" : "\(rate)x")
+                            .font(.caption)
+                            .foregroundColor(.white)
+                    }
+                    if pipSupported {
+                        Button { togglePiP() } label: {
+                            Image(systemName: isPipActive ? "pip.exit" : "pip.enter")
+                                .foregroundColor(.white)
+                        }
+                    }
+                    Button { fillMode.toggle() } label: {
+                        Image(systemName: fillMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .foregroundColor(.white)
+                    }
+                    SystemVolumeView()
+                        .frame(width: 80, height: 30)
+                    Button { isFullscreen = true } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .foregroundColor(.white)
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            .padding(.bottom, 6)
+            .background(
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.6)],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+        }
+    }
+
+    private var centerPlayButton: some View {
+        Button(action: togglePlay) {
+            Image(systemName: "play.fill")
+                .font(.system(size: 28))
+                .foregroundColor(.white)
+                .frame(width: 64, height: 64)
+                .glassCard(cornerRadius: 32)
+        }
+    }
+
+    private var replayButton: some View {
+        Button {
+            seek(to: 0)
+            togglePlay()
+        } label: {
+            Label("重播", systemImage: "arrow.counterclockwise")
+                .foregroundColor(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .glassCard(cornerRadius: 20)
+        }
+    }
+
+    private var streamMissingView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "play.slash")
+                .font(.largeTitle)
+                .foregroundColor(.secondary)
+            Text("播放地址未拿到，请重试")
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            Button("重试") { onRetry?() }
+                .buttonStyle(.bordered)
+                .tint(.white)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - 播放控制
+
+    /// 中字/原版切换：不断掉播放器，只换当前 item，并尽量保持原播放位置。
+    /// 以前这里只在 player == nil 时建播放器，切中字版换了地址也不会生效。
+    private func switchStream(to urlString: String) {
+        guard let url = URL(string: urlString), let player else { return }
+        if (player.currentItem?.asset as? AVURLAsset)?.url.absoluteString == urlString { return }
+        let wasPlaying = isPlaying
+        let pos = currentTime
+        player.replaceCurrentItem(with: AVPlayerItem(asset: AVURLAsset(url: url)))
+        duration = parseDurationString(detail.duration)
+        didEnd = false
+        playFailed = false
+        if pos > 0 {
+            player.seek(to: CMTime(seconds: pos, preferredTimescale: 600))
+            currentTime = pos
+        }
+        if wasPlaying {
+            player.play()
+            isPlaying = true
+        }
+        resetHideTimer()
+    }
+
+    /// 播放失败重建播放器：从当前进度续播，而不是从头开始。
+    private func rebuildPlayer() {
+        resumePosition = currentTime
+        player?.pause()
+        player = nil
+        playFailed = false
+        isBuffering = false
+        setupPlayerIfNeeded()
+    }
+
+    private func setupPlayerIfNeeded() {
+        guard player == nil, hasStream,
+              let urlString = detail.streamURL,
+              let url = URL(string: urlString) else { return }
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            // 音频会话失败不影响建播放器，继续
+        }
+        let item = AVPlayerItem(asset: AVURLAsset(url: url))
+        let p = AVPlayer(playerItem: item)
+        p.automaticallyWaitsToMinimizeStalling = true
+        player = p
+        duration = parseDurationString(detail.duration)
+        let start = resumePosition ?? startPosition
+        resumePosition = nil
+        if start > 0 {
+            p.seek(to: CMTime(seconds: start, preferredTimescale: 600))
+            currentTime = start
+        }
+        if autoplay {
+            p.play()
+            isPlaying = true
+        }
+        resetHideTimer()
+    }
+
+    private func setupPiP() {
+        guard AVPictureInPictureController.isPictureInPictureSupported(),
+              let layer = layerHolder.layer,
+              let pip = AVPictureInPictureController(playerLayer: layer) else { return }
+        pipDelegate.onStart = { MainActor.assumeIsolated { self.isPipActive = true } }
+        pipDelegate.onStop = { MainActor.assumeIsolated { self.isPipActive = false } }
+        pip.delegate = pipDelegate
+        pipController = pip
+        pipSupported = true
+    }
+
+    private func togglePiP() {
+        guard let pip = pipController else { return }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        } else {
+            pip.startPictureInPicture()
+        }
+    }
+
+    private func togglePlay() {
+        guard let player else { return }
+        if didEnd {
+            player.seek(to: .zero)
+            currentTime = 0
+            didEnd = false
+            player.play()
+            isPlaying = true
+        } else if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.play()
+            isPlaying = true
+        }
+        resetHideTimer()
+    }
+
+    private func seek(by seconds: Double) {
+        seek(to: currentTime + seconds)
+    }
+
+    private func seek(to seconds: Double) {
+        guard let player else { return }
+        let target = min(max(0, seconds), duration > 0 ? duration : seconds)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        currentTime = target
+        didEnd = false
+        resetHideTimer()
+    }
+
+    private func setRate(_ speed: Float) {
+        rate = speed
+        guard let player else { return }
+        if isPlaying {
+            player.rate = speed
+        } else {
+            player.defaultRate = speed
+        }
+    }
+
+    private func toggleControls() {
+        controlsVisible.toggle()
+        if controlsVisible {
+            resetHideTimer()
+        } else {
+            hideTask?.cancel()
+        }
+    }
+
+    private func resetHideTimer() {
+        hideTask?.cancel()
+        guard isPlaying else { return }
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            controlsVisible = false
+        }
+    }
+
+    // MARK: - 状态轮询与进度保存
+
+    private func pollLoop() async {
+        guard player != nil else { return }
+        while !Task.isCancelled {
+            updatePlaybackState()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+    }
+
+    private func updatePlaybackState() {
+        guard let player, let item = player.currentItem else { return }
+        // 播放器在等数据 = 卡顿缓冲；用户暂停时是 .paused，不会误显示。
+        isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        if item.status == .failed {
+            playFailed = true
+            if isPlaying { isPlaying = false }
+        }
+        if !scrubbing {
+            let t = player.currentTime().seconds
+            if t.isFinite { currentTime = t }
+        }
+        let d = item.duration.seconds
+        if d.isFinite, d > 0 { duration = d }
+        if let range = item.loadedTimeRanges.first?.timeRangeValue {
+            let end = range.start.seconds + range.duration.seconds
+            if end.isFinite { buffered = end }
+        }
+        let playing = player.rate > 0
+        if playing != isPlaying { isPlaying = playing }
+        if duration > 0, currentTime >= duration - 0.3, !didEnd, isPlaying {
+            didEnd = true
+            player.pause()
+            isPlaying = false
+        }
+        if isPlaying, currentTime > 0 {
+            let now = Date()
+            if now.timeIntervalSince(lastSavedAt) > 5 {
+                lastSavedAt = now
+                saveCurrentProgress()
+            }
+        }
+    }
+
+    private func saveCurrentProgress() {
+        guard currentTime > 0 else { return }
+        store.saveProgress(code: detail.code, position: currentTime)
+    }
+
+    private func saveAndTeardown() {
+        saveCurrentProgress()
+        hideTask?.cancel()
+        hudTask?.cancel()
+        UIApplication.shared.isIdleTimerDisabled = false
+        if !isPipActive {
+            player?.pause()
+            try? AVAudioSession.sharedInstance().setActive(false)
+        }
+    }
+}
+
+// MARK: - 播放层
+
+final class PlayerLayerHolder {
+    weak var layer: AVPlayerLayer?
+}
+
+final class PlayerLayerContainerView: UIView {
+    let playerLayer = AVPlayerLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        layer.addSublayer(playerLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playerLayer.frame = bounds
+    }
+}
+
+struct PlayerLayerView: UIViewRepresentable {
+    var player: AVPlayer
+    var holder: PlayerLayerHolder?
+
+    func makeUIView(context: Context) -> PlayerLayerContainerView {
+        let v = PlayerLayerContainerView()
+        v.playerLayer.player = player
+        holder?.layer = v.playerLayer
+        return v
+    }
+
+    func updateUIView(_ uiView: PlayerLayerContainerView, context: Context) {
+        uiView.playerLayer.player = player
+        holder?.layer = uiView.playerLayer
+    }
+}
+
+// MARK: - 画中画代理
+
+final class PiPDelegate: NSObject, AVPictureInPictureControllerDelegate {
+    var onStart: (() -> Void)?
+    var onStop: (() -> Void)?
+
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onStart?()
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onStop?()
+    }
+}
+
+// MARK: - 系统音量桥：MPVolumeView 的 slider 懒创建，找到后留给手势调音量用
+
+final class VolumeBridge: @unchecked Sendable {
+    static let shared = VolumeBridge()
+    weak var slider: UISlider?
+    private init() {}
+}
+
+struct SystemVolumeView: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let v = MPVolumeView()
+        v.showsRouteButton = false
+        return v
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        DispatchQueue.main.async {
+            if let slider = uiView.subviews.compactMap({ $0 as? UISlider }).first {
+                VolumeBridge.shared.slider = slider
+            }
+        }
+    }
+}
+
+// MARK: - HUD 与进度条
+
+struct PlayerHUD: Equatable {
+    var icon: String
+    var text: String
+}
+
+struct PlayerHUDView: View {
+    var hud: PlayerHUD
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: hud.icon)
+                .font(.title2)
+                .foregroundColor(.white)
+            Text(hud.text)
+                .font(.subheadline)
+                .foregroundColor(.white)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .glassCard(cornerRadius: 14)
+    }
+}
+
+struct SeekBar: View {
+    var current: Double
+    var buffered: Double
+    var duration: Double
+    var scrubValue: Double?
+    var onScrubChanged: (Double) -> Void
+    var onScrubEnded: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let shown = scrubValue ?? current
+            let progress = duration > 0 ? min(max(shown / duration, 0), 1) : 0
+            let buf = duration > 0 ? min(max(buffered / duration, 0), 1) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.3)).frame(height: 4)
+                Capsule().fill(Color.white.opacity(0.5))
+                    .frame(width: width * CGFloat(buf), height: 4)
+                Capsule().fill(Color.red)
+                    .frame(width: width * CGFloat(progress), height: 4)
+                Circle().fill(Color.white)
+                    .frame(width: 14, height: 14)
+                    .offset(x: width * CGFloat(progress) - 7)
+            }
+            .frame(height: 20)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let fraction = min(max(value.location.x / width, 0), 1)
+                        onScrubChanged(fraction * duration)
+                    }
+                    .onEnded { value in
+                        let fraction = min(max(value.location.x / width, 0), 1)
+                        onScrubEnded(fraction * duration)
+                    }
+            )
+        }
+        .frame(height: 20)
+    }
+}
+
+// MARK: - 全屏播放器：复用同一个 AVPlayer 再挂一层画面，退出恢复竖屏
+
+struct FullscreenPlayerView: View {
+    var player: AVPlayer
+    var title: String
+    var duration: Double
+    var onClose: () -> Void
+
+    @State private var currentTime: Double = 0
+    @State private var buffered: Double = 0
+    @State private var isPlaying = false
+    @State private var controlsVisible = true
+    @State private var rate: Float = 1
+    @State private var scrubbing = false
+    @State private var scrubValue: Double = 0
+    @State private var hud: PlayerHUD?
+    @State private var hudTask: Task<Void, Never>?
+    @State private var hideTask: Task<Void, Never>?
+    @State private var dragInProgress = false
+    @State private var dragStartBrightness: CGFloat = 0
+    @State private var dragStartVolume: Float = 0
+
+    var displayTime: Double { scrubbing ? scrubValue : currentTime }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            PlayerLayerView(player: player)
+            HStack(spacing: 0) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 1) { toggleControls() }
+                    .onTapGesture(count: 2) { seek(by: -10) }
+                    .gesture(verticalDragGesture(isLeft: true))
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 1) { toggleControls() }
+                    .onTapGesture(count: 2) { seek(by: 10) }
+                    .gesture(verticalDragGesture(isLeft: false))
+            }
+            if controlsVisible {
+                VStack {
+                    HStack {
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .foregroundColor(.white)
+                                .padding(8)
+                        }
+                        Text(title)
+                            .font(.subheadline)
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 8)
+                    .background(
+                        LinearGradient(
+                            colors: [.black.opacity(0.6), .clear],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                    )
+                    Spacer()
+                    VStack(spacing: 6) {
+                        SeekBar(
+                            current: currentTime,
+                            buffered: buffered,
+                            duration: duration,
+                            scrubValue: scrubbing ? scrubValue : nil,
+                            onScrubChanged: { value in
+                                scrubbing = true
+                                scrubValue = value
+                            },
+                            onScrubEnded: { value in
+                                scrubbing = false
+                                scrubValue = 0
+                                seek(to: value)
+                            }
+                        )
+                        HStack(spacing: 16) {
+                            Button(action: togglePlay) {
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                    .foregroundColor(.white)
+                            }
+                            Button { seek(by: -10) } label: {
+                                Image(systemName: "gobackward.10").foregroundColor(.white)
+                            }
+                            Button { seek(by: 10) } label: {
+                                Image(systemName: "goforward.10").foregroundColor(.white)
+                            }
+                            Text("\(formatClockTime(displayTime)) / \(formatClockTime(duration))")
+                                .font(.caption2)
+                                .foregroundColor(.white)
+                            Spacer()
+                            Menu {
+                                ForEach([0.5, 1.0, 1.25, 1.5, 2.0], id: \.self) { speed in
+                                    Button(speed == 1.0 ? "正常 1x" : "\(speed)x") { setRate(Float(speed)) }
+                                }
+                            } label: {
+                                Text(rate == 1 ? "倍速" : "\(rate)x")
+                                    .font(.caption)
+                                    .foregroundColor(.white)
+                            }
+                            Button(action: onClose) {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .foregroundColor(.white)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                    .padding(.bottom, 8)
+                    .background(
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.6)],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                    )
+                }
+            }
+            if !isPlaying {
+                Button(action: togglePlay) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 28))
+                        .foregroundColor(.white)
+                        .frame(width: 64, height: 64)
+                        .glassCard(cornerRadius: 32)
+                }
+            }
+            if let hud {
+                PlayerHUDView(hud: hud)
+                    .allowsHitTesting(false)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .statusBarHidden(true)
+        .onAppear {
+            requestInterfaceOrientation(.landscapeRight)
+            UIApplication.shared.isIdleTimerDisabled = true
+            resetHideTimer()
+        }
+        .onDisappear {
+            requestInterfaceOrientation(.portrait)
+            UIApplication.shared.isIdleTimerDisabled = false
+            hideTask?.cancel()
+            hudTask?.cancel()
+        }
+        .task {
+            while !Task.isCancelled {
+                updateState()
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    private func updateState() {
+        if !scrubbing {
+            let t = player.currentTime().seconds
+            if t.isFinite { currentTime = t }
+        }
+        if let range = player.currentItem?.loadedTimeRanges.first?.timeRangeValue {
+            let end = range.start.seconds + range.duration.seconds
+            if end.isFinite { buffered = end }
+        }
+        isPlaying = player.rate > 0
+    }
+
+    private func togglePlay() {
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.play()
+            isPlaying = true
+        }
+        resetHideTimer()
+    }
+
+    private func seek(by seconds: Double) {
+        seek(to: currentTime + seconds)
+    }
+
+    private func seek(to seconds: Double) {
+        let target = min(max(0, seconds), duration > 0 ? duration : seconds)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        currentTime = target
+        resetHideTimer()
+    }
+
+    private func setRate(_ speed: Float) {
+        rate = speed
+        if isPlaying {
+            player.rate = speed
+        } else {
+            player.defaultRate = speed
+        }
+    }
+
+    private func toggleControls() {
+        controlsVisible.toggle()
+        if controlsVisible {
+            resetHideTimer()
+        } else {
+            hideTask?.cancel()
+        }
+    }
+
+    private func resetHideTimer() {
+        hideTask?.cancel()
+        guard isPlaying else { return }
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            controlsVisible = false
+        }
+    }
+
+    private func verticalDragGesture(isLeft: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 10)
+            .onChanged { value in
+                guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                if !dragInProgress {
+                    dragInProgress = true
+                    dragStartBrightness = UIScreen.main.brightness
+                    dragStartVolume = AVAudioSession.sharedInstance().outputVolume
+                }
+                let delta = -value.translation.height / 200
+                if isLeft {
+                    let newValue = min(max(dragStartBrightness + delta, 0), 1)
+                    UIScreen.main.brightness = newValue
+                    hud = PlayerHUD(icon: "sun.max.fill", text: "亮度 \(Int(newValue * 100))%")
+                } else {
+                    let newValue = min(max(dragStartVolume + Float(delta), 0), 1)
+                    if let slider = VolumeBridge.shared.slider {
+                        slider.value = newValue
+                        slider.sendActions(for: .valueChanged)
+                    }
+                    hud = PlayerHUD(icon: "speaker.wave.3.fill", text: "音量 \(Int(newValue * 100))%")
+                }
+                hudTask?.cancel()
+                hudTask = Task {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    hud = nil
+                }
+            }
+            .onEnded { _ in dragInProgress = false }
+    }
+}
+
+private func requestInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
+    guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+    let mask: UIInterfaceOrientationMask = orientation == .portrait ? .portrait : .landscapeRight
+    scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
+}
