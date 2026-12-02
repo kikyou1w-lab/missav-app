@@ -425,8 +425,10 @@ enum MissAVParse {
 
     // MARK: 首页
 
-    /// 分区标题中英映射：中文归一成英文 canonical，未知分区保留原名
+    /// 分区标题中英映射：中文归一成英文 canonical，未知分区保留原名。
+    /// 页头 h1 是站名标题（Watch HD JAV Online...）时，它起的那节就是首节推荐。
     static func canonicalSectionTitle(_ raw: String) -> String {
+        if raw.contains("Watch HD JAV") { return "Recommended for you" }
         switch raw {
         case "推薦", "推荐": return "Recommended for you"
         case "新作": return "New Releases"
@@ -442,8 +444,8 @@ enum MissAVParse {
     /// Big Breasts、Wife 等）；未知分区有卡片也保留为一节，见 parseHome。
     static func parseHome(html: String) -> HomeResponse {
         let cleanHTML = MissAVAdFilter.stripAds(html)
-        // 按 h1/h2/h3 切段：每个标题起一节，到下一个标题为止
-        let headings = MissAVRX.all(#"<h[123][^>]*>([\s\S]*?)</h[123]>"#, in: cleanHTML)
+        // 按 h1/h2/h3/h4 切段：每个标题起一节，到下一个标题为止
+        let headings = MissAVRX.all(#"<h[1234][^>]*>([\s\S]*?)</h[1234]>"#, in: cleanHTML)
         var sections: [HomeSection] = []
         if !headings.isEmpty {
             // 标题在原文中的位置
@@ -475,6 +477,19 @@ enum MissAVParse {
                     sections[existing].items = merged
                 } else {
                     sections.append(HomeSection(title: title, items: items))
+                }
+            }
+            // 首节兜底：实测首页前 12 条卡片在第一个标题之前（抓到的首页文本里
+            // "Recent update" 之前已有 12 条），首节标题不在 h1–h4 里时这段
+            // 会被漏掉。去重后放最前面当推荐节。
+            if let first = bounds.first {
+                let headItems = parseList(html: String(cleanHTML[..<first.start]))
+                if !headItems.isEmpty {
+                    let seen = Set(sections.flatMap { $0.items.map { $0.id } })
+                    let fresh = headItems.filter { !seen.contains($0.id) }
+                    if !fresh.isEmpty {
+                        sections.insert(HomeSection(title: "Recommended for you", items: fresh), at: 0)
+                    }
                 }
             }
         }
@@ -637,8 +652,9 @@ enum MissAVParse {
 actor MissAVClient {
     static let shared = MissAVClient()
 
-    /// iPhone Safari iOS 17 UA（桌面 UA 会拿到另一套版面，解析会错）
-    static let iPhoneUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    /// iPhone Safari 当前版 UA（桌面 UA 会拿到另一套版面，解析会错；
+    /// 黑料也是写死当前版 Safari UA 直连，不用默认的 CFNetwork UA）
+    static let iPhoneUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     /// 同站域名只写一处，按顺序试
     static let hosts = ["missav.ai", "missav.ws", "missav123.com"]
@@ -652,6 +668,17 @@ actor MissAVClient {
     static func isChallengeHTML(_ html: String) -> Bool {
         let lower = html.lowercased()
         return challengeMarkers.contains { lower.contains($0) }
+    }
+
+    /// 内容页：不是挑战页、且至少含一个详情链接（/en/编号这种），
+    /// 或含详情页标志（og:title / Release date，详情页没有相关视频区块）。
+    /// 首页空数据的根因就是这里没卡住：以前 WebView 第一次 didFinish
+    /// 就把挑战页 HTML 当成功返回，解析不到卡片就报空。
+    static func isContentHTML(_ html: String) -> Bool {
+        guard !isChallengeHTML(html) else { return false }
+        if !MissAVRX.first(MissAVParse.detailLinkPattern, in: html).isEmpty { return true }
+        if !MissAVParse.metaContent(html, property: "og:title").isEmpty { return true }
+        return html.contains("Release date")
     }
 
     // MARK: 抓取
@@ -696,13 +723,36 @@ actor MissAVClient {
     }
 
     /// WKWebView 兜底取 HTML：challenge 时 View 层调这个。
-    /// 403 / 挑战页的 HTML 也原样返回，让解析层判断，不在这里抛错；
-    /// 只有 WebView 本身加载失败（超时等）才抛错。
+    /// 按域名顺序试：拿到内容页才返回；拿到的还是挑战页就换下一个域名；
+    /// 全部域名都过不了挑战才抛 challenge（调用方显示“站方验证”，不是“数据为空”）；
+    /// 全部域名都不是挑战页、但都没卡片，才抛 empty。
+    /// 旧写法只试 hostIndex 那一个域名、且挑战页 HTML 原样返回当成功，
+    /// 是首页空数据的另一半根因。
     func fetchHTMLViaWebView(path: String) async throws -> String {
         let p = path.hasPrefix("/") ? path : "/" + path
-        let host = Self.hosts[hostIndex]
-        guard let url = URL(string: "https://\(host)\(p)") else { throw MissAVError.badURL }
-        return try await WebViewHTMLFetcher.shared.fetchHTML(url: url)
+        var lastError: Error = MissAVError.challenge
+        for attempt in 0..<Self.hosts.count {
+            let host = Self.hosts[(hostIndex + attempt) % Self.hosts.count]
+            guard let url = URL(string: "https://\(host)\(p)") else { continue }
+            do {
+                let html = try await WebViewHTMLFetcher.shared.fetchHTML(url: url)
+                if Self.isContentHTML(html) {
+                    hostIndex = (hostIndex + attempt) % Self.hosts.count
+                    return html
+                }
+                lastError = Self.isChallengeHTML(html) ? MissAVError.challenge : MissAVError.empty
+            } catch let e as MissAVError {
+                // 挑战一直没跑完（timeout）：按验证未过算，换下一个域名再试
+                if case .timeout = e {
+                    lastError = MissAVError.challenge
+                } else {
+                    lastError = e
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
     /// 先 URLSession 直连；被 403 / 挑战页拦住时，自动用 WKWebView 兜底取 HTML
@@ -719,6 +769,8 @@ actor MissAVClient {
 
     func home(language: String = "en") async throws -> HomeResponse {
         let html = try await fetchHTMLWithFallback(path: "/\(language)")
+        // 纵深防御：挑战页 HTML 绝不能进解析，否则又报“数据为空”
+        if Self.isChallengeHTML(html) { throw MissAVError.challenge }
         let parsed = MissAVParse.parseHome(html: html)
         guard !parsed.isEmpty else { throw MissAVError.empty }
         return parsed
@@ -730,6 +782,7 @@ actor MissAVClient {
             p += p.contains("?") ? "&page=\(page)" : "?page=\(page)"
         }
         let html = try await fetchHTMLWithFallback(path: p)
+        if Self.isChallengeHTML(html) { throw MissAVError.challenge }
         let items = MissAVParse.parseList(html: html)
         guard !items.isEmpty else { throw MissAVError.empty }
         // 每页 12 条：满页或有下一页链接都算还有更多
@@ -743,6 +796,7 @@ actor MissAVClient {
         let normalized = MissAVParse.normalizeCode(code)
         guard !normalized.isEmpty else { throw MissAVError.badURL }
         let html = try await fetchHTMLWithFallback(path: "/\(language)/\(normalized)")
+        if Self.isChallengeHTML(html) { throw MissAVError.challenge }
         let parsed = MissAVParse.parseDetail(html: html, code: normalized)
         guard !parsed.title.isEmpty || !parsed.actress.isEmpty || !parsed.genres.isEmpty || parsed.streamFound
         else { throw MissAVError.empty }
