@@ -83,7 +83,7 @@ struct PlayerView: View {
                         topBar
                         bottomControls
                     }
-                    if !isPlaying && !didEnd {
+                    if !isPlaying && !didEnd && !isBuffering && !playFailed {
                         centerPlayButton
                     }
                     if didEnd {
@@ -158,8 +158,11 @@ struct PlayerView: View {
                 FullscreenPlayerView(
                     player: player,
                     title: detail.title,
-                    duration: duration,
-                    onClose: { isFullscreen = false }
+                    duration: $duration,
+                    onClose: { isFullscreen = false },
+                    // 全屏里点暂停也是用户手动接管：原版 item 还没 ready 时
+                    // 后台中字版换地址不能再自己播起来（最初 1–2 秒的窄边）。
+                    onUserPause: { autoplayPending = false }
                 )
             }
         }
@@ -585,6 +588,15 @@ struct PlayerView: View {
         // 播放器在等数据 = 卡顿缓冲；等新 item 就绪期间也算缓冲，不显示播放按钮误导。
         isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate || readyTask != nil
         if item.status == .failed {
+            // 首次失败先自动重建一次再试：m3u8 CDN 偶发 403/500/超时
+            // （surrit.mrstcdn.store 前面是 Cloudflare，会拦机房出口 IP），
+            // 服务器二十遍实测里失败后重试多数能通；只自动试一次，
+            // 再失败才显示错误、让用户点重试，不无限循环。
+            if !stallRebuilt {
+                stallRebuilt = true
+                rebuildPlayer(resetStall: false)
+                return
+            }
             playFailed = true
             playError = item.error?.localizedDescription
             if isPlaying { isPlaying = false }
@@ -814,12 +826,20 @@ struct SeekBar: View {
 struct FullscreenPlayerView: View {
     var player: AVPlayer
     var title: String
-    var duration: Double
+    // 绑定而不是创建时传值：1–2 秒内进全屏时时长还是 0，传值版全屏里
+    // 永远显示 0:00、进度条也拖不动；绑定后 updateState 会补上真实时长。
+    @Binding var duration: Double
     var onClose: () -> Void
+    /// 全屏里用户点了暂停：告诉内嵌播放器清掉 autoplayPending，
+    /// 否则后台中字版换地址时会自己播起来。
+    var onUserPause: (() -> Void)? = nil
 
     @State private var currentTime: Double = 0
     @State private var buffered: Double = 0
     @State private var isPlaying = false
+    /// 全屏里也要显示缓冲/失败状态：以前只有内嵌页有，卡住时全屏只剩冻帧。
+    @State private var isBuffering = false
+    @State private var playFailed = false
     @State private var controlsVisible = true
     @State private var rate: Float = 1
     @State private var scrubbing = false
@@ -944,13 +964,32 @@ struct FullscreenPlayerView: View {
                     )
                 }
             }
-            if !isPlaying {
+            if !isPlaying && !isBuffering && !playFailed {
                 Button(action: togglePlay) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 28))
                         .foregroundColor(.white)
                         .frame(width: 64, height: 64)
                         .glassCard(cornerRadius: 32)
+                }
+            }
+            if isBuffering && !playFailed {
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("缓冲中…")
+                        .font(.caption)
+                        .foregroundColor(.white)
+                }
+            }
+            if playFailed {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.title2)
+                        .foregroundColor(.white)
+                    Text("播放失败，退出后点重试")
+                        .font(.subheadline)
+                        .foregroundColor(.white)
                 }
             }
             if let hud {
@@ -988,14 +1027,23 @@ struct FullscreenPlayerView: View {
             let end = range.start.seconds + range.duration.seconds
             if end.isFinite { buffered = end }
         }
-        isPlaying = player.rate > 0
+        // 时长在这里补：进全屏早、item 还没 ready 时传进来的 duration 是 0。
+        if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
+        // 别用 rate>0 判播放：卡顿等数据时 rate 也是 >0，会把冻帧误判成正在播，
+        // 中央播放键就藏起来了；和内嵌页一样用 timeControlStatus 判。
+        isPlaying = player.timeControlStatus == .playing
+        isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        playFailed = player.currentItem?.status == .failed
     }
 
     private func togglePlay() {
         if isPlaying {
             player.pause()
             isPlaying = false
+            onUserPause?()
         } else {
+            // 播到头了再点播放：先回 0 再播，否则 play() 在片尾什么都不做。
+            if duration > 0, currentTime >= duration - 0.3 { seek(to: 0) }
             player.play()
             isPlaying = true
         }
