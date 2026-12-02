@@ -204,14 +204,17 @@ struct VideoThumb<Content: View>: View {
 /// 视频封面（16:9），只加载数据层返回的封面图地址，走图片缓存。
 /// 外框先按格子宽度定死 16:9，图片只在框里填充裁剪，不让原图尺寸撑大卡片。
 /// 加载失败点一下重试。
+/// prefetchURLs：本张出现时顺带预下后几张封面，往下翻时不用现等
+/// （服务器实测冷封面 0.6–2.1 秒一张，以前翻到哪才下到哪）。
 struct VideoThumbImage: View {
     var url: String
+    var prefetchURLs: [String] = []
 
     var body: some View {
         Color.clear
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay {
-                VideoThumb(url: url) { phase, retry in
+                VideoThumb(url: url, prefetchURLs: prefetchURLs) { phase, retry in
                     switch phase {
                     case .success(let image):
                         Image(uiImage: image).resizable().scaledToFill()
@@ -399,11 +402,12 @@ struct ChineseSubtitleBadge: View {
 /// 每张卡片高度完全一样，同一行不会参差不齐。
 struct VideoGridCard: View {
     var card: VideoCard
+    var prefetchURLs: [String] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottomTrailing) {
-                VideoThumbImage(url: card.cover)
+                VideoThumbImage(url: card.cover, prefetchURLs: prefetchURLs)
                 if !card.duration.isEmpty {
                     DurationBadge(text: card.duration)
                         .padding(6)
@@ -442,9 +446,16 @@ struct VideoGrid: View {
             columns: [GridItem(.flexible()), GridItem(.flexible())],
             spacing: 12
         ) {
-            ForEach(items) { card in
-                NavigationLink(value: card) { VideoGridCard(card: card) }
-                    .buttonStyle(.plain)
+            // 每张卡片出现时，顺带预下后面两张的封面：往下翻时图已经
+            // 在缓存里了，不用现等。只预 2 张，太多会抢当前屏的带宽。
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, card in
+                NavigationLink(value: card) {
+                    VideoGridCard(
+                        card: card,
+                        prefetchURLs: Array(items.dropFirst(idx + 1).prefix(2)).map(\.cover)
+                    )
+                }
+                .buttonStyle(.plain)
             }
         }
     }
