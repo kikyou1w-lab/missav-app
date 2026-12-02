@@ -855,6 +855,8 @@ struct FullscreenPlayerView: View {
                         // 大快进/后退按钮：放在进度条上方、画面下方那片空黑区里
                         // （竖屏全屏时 16:9 画面上下留黑边，这里正好是用户圈出的位置），
                         // 只在 controlsVisible 时显示，和底部栏一起显隐。
+                        // 2026-12-02 用户反馈按钮可以再往上一点：底部间距由 12 改 36，
+                        // 整排按钮上移 24 点，仍在黑区内，不压画面、不碰进度条。
                         HStack(spacing: 80) {
                             Button { seek(by: -10) } label: {
                                 Image(systemName: "gobackward.10")
@@ -871,7 +873,7 @@ struct FullscreenPlayerView: View {
                                     .contentShape(Rectangle())
                             }
                         }
-                        .padding(.bottom, 12)
+                        .padding(.bottom, 36)
                         SeekBar(
                             current: currentTime,
                             buffered: buffered,
