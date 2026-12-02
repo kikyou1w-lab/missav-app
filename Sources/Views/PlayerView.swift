@@ -852,6 +852,26 @@ struct FullscreenPlayerView: View {
                     )
                     Spacer()
                     VStack(spacing: 6) {
+                        // 大快进/后退按钮：放在进度条上方、画面下方那片空黑区里
+                        // （竖屏全屏时 16:9 画面上下留黑边，这里正好是用户圈出的位置），
+                        // 只在 controlsVisible 时显示，和底部栏一起显隐。
+                        HStack(spacing: 80) {
+                            Button { seek(by: -10) } label: {
+                                Image(systemName: "gobackward.10")
+                                    .font(.system(size: 48))
+                                    .foregroundColor(.white)
+                                    .frame(width: 64, height: 64)
+                                    .contentShape(Rectangle())
+                            }
+                            Button { seek(by: 10) } label: {
+                                Image(systemName: "goforward.10")
+                                    .font(.system(size: 48))
+                                    .foregroundColor(.white)
+                                    .frame(width: 64, height: 64)
+                                    .contentShape(Rectangle())
+                            }
+                        }
+                        .padding(.bottom, 12)
                         SeekBar(
                             current: currentTime,
                             buffered: buffered,
@@ -871,12 +891,6 @@ struct FullscreenPlayerView: View {
                             Button(action: togglePlay) {
                                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                                     .foregroundColor(.white)
-                            }
-                            Button { seek(by: -10) } label: {
-                                Image(systemName: "gobackward.10").foregroundColor(.white)
-                            }
-                            Button { seek(by: 10) } label: {
-                                Image(systemName: "goforward.10").foregroundColor(.white)
                             }
                             Text("\(formatClockTime(displayTime)) / \(formatClockTime(duration))")
                                 .font(.caption2)
