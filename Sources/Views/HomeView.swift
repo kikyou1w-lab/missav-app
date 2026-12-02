@@ -73,6 +73,13 @@ struct HomeView: View {
     private func load(force: Bool = false) async {
         if home != nil && !force { return }
         if loading { return }
+        // 先显示上次存的首页（30 分钟内有效）：冷启动分区接口曾要 12.9 秒，
+        // 以前只能白屏等；现在旧内容立刻顶上，后台静默刷新，刷到了就换新。
+        // 强制刷新（下拉）不走缓存。
+        if !force, home == nil, let cached = MissAVClient.loadCachedHome() {
+            home = cached
+            error = nil
+        }
         loading = true
         defer { loading = false }
         do {
@@ -89,6 +96,7 @@ struct HomeView: View {
             moreHasMore = true
         } catch {
             // 有内容在显示时静默失败，不弹错误页；无内容才显示错误。
+            // 缓存顶上的也算有内容，刷新失败就留着旧的。
             if home == nil {
                 self.error = error
             }

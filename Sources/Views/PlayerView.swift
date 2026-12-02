@@ -51,6 +51,13 @@ struct PlayerView: View {
     /// 等新 item readyToPlay 再 seek+play 的任务：换地址 / 建播放器时用，
     /// 避免同步 replace+seek+play 把播放器卡在黑屏 0:00。
     @State private var readyTask: Task<Void, Never>?
+    /// 自动播放意图还没消费：详情页现在先渲染原版、中字版在后台回来再
+    /// 换地址，换地址时原版 item 可能还没 ready、play() 还没跑过，
+    /// switchStream 只看 isPlaying 会把自动播放丢了（画面停在 0:00 等
+    /// 用户点播放）。这个标记只在第一次建播放器时按 autoplay 装填，
+    /// 用户手动点播放/暂停、或任一 ready 任务跑完就清掉，重建不重装。
+    @State private var autoplayPending = false
+    @State private var autoplayArmed = false
     /// 当前 item 的加载错误（item.error），失败时显示给用户看，不只写“请重试”。
     @State private var playError: String?
     /// 卡死看门狗：rate>0 但 currentTime 不动多久了 / 上次看到的时间 / 是否已自动重建过一次
@@ -374,8 +381,10 @@ struct PlayerView: View {
         duration = parseDurationString(detail.duration)
         let item = AVPlayerItem(asset: AVURLAsset(url: url))
         player.replaceCurrentItem(with: item)
+        // 原版 item 还没 ready 就被换掉时，play() 还没跑过、isPlaying
+        // 还是 false：只看 wasPlaying 会丢自动播放，用 autoplayPending 接着。
         readyTask = Task {
-            await waitReadyThenStart(item: item, seekTo: pos > 0 ? pos : nil, shouldPlay: wasPlaying)
+            await waitReadyThenStart(item: item, seekTo: pos > 0 ? pos : nil, shouldPlay: wasPlaying || autoplayPending)
         }
         resetHideTimer()
     }
@@ -416,6 +425,9 @@ struct PlayerView: View {
             player.play()
             isPlaying = true
         }
+        // 起播决定做完了才消费自动播放意图：清早了，换地址正好卡在
+        // seek 等待里时，switchStream 会以为用户不要自动播放。
+        autoplayPending = false
         resetHideTimer()
     }
 
@@ -441,6 +453,12 @@ struct PlayerView: View {
         guard player == nil, hasStream,
               let urlString = detail.streamURL,
               let url = URL(string: urlString) else { return }
+        // 只在第一次建播放器时装填自动播放意图：重建（失败重试/看门狗）
+        // 不重装，否则用户暂停后重建会自己又播起来。
+        if !autoplayArmed {
+            autoplayPending = autoplay
+            autoplayArmed = true
+        }
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try AVAudioSession.sharedInstance().setActive(true)
@@ -491,6 +509,9 @@ struct PlayerView: View {
 
     private func togglePlay() {
         guard let player else { return }
+        // 用户手动接管了播放/暂停，自动播放意图作废：之后再换地址
+        // （比如后台回来的中字版）不能再自己播起来。
+        autoplayPending = false
         if didEnd {
             player.seek(to: .zero)
             currentTime = 0

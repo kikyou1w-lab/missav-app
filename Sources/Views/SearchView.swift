@@ -6,6 +6,9 @@ struct SearchView: View {
     @State private var searched = false
     @State private var loading = false
     @State private var error: Error?
+    /// 正在跑的搜索任务：连点两次搜索时先取消旧的，慢的旧结果回来
+    /// 不能盖掉新的，否则搜 A 的结果会闪回搜 B 的页面上。
+    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -57,11 +60,15 @@ struct SearchView: View {
         guard !kw.isEmpty else { return }
         loading = true
         searched = true
-        Task {
+        searchTask?.cancel()
+        searchTask = Task {
             do {
-                results = try await MissAVClient.shared.search(keyword: kw).list
+                let list = try await MissAVClient.shared.search(keyword: kw).list
+                guard !Task.isCancelled else { return }
+                results = list
                 error = nil
             } catch {
+                guard !Task.isCancelled else { return }
                 self.error = error
             }
             loading = false
