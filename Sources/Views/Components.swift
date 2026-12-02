@@ -306,10 +306,14 @@ struct LoadingView: View {
 struct ErrorView: View {
     var message: String
     var retry: () -> Void
+    /// 错误图标：默认 wifi 感叹号；用 init(error:retry:) 时按错误类型换
+    ///（断网 wifi.slash、超时 clock、站方验证 shield、空数据 film），
+    /// 不再所有错都顶一个 wifi 图标让用户以为“没有网络”。
+    var icon: String = "wifi.exclamationmark"
 
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: "wifi.exclamationmark")
+            Image(systemName: icon)
                 .font(.largeTitle)
                 .foregroundColor(.secondary)
             Text(message)
@@ -320,6 +324,72 @@ struct ErrorView: View {
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+extension ErrorView {
+    /// 按错误类型给图标和文案：断网、超时、站方验证、数据为空各有说法。
+    init(error: Error, retry: @escaping () -> Void) {
+        self.message = Self.message(for: error)
+        self.retry = retry
+        self.icon = Self.icon(for: error)
+    }
+
+    private static func message(for error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet:
+                return "没有网络连接，请检查网络后重试"
+            case .networkConnectionLost:
+                return "网络连接已断开，请重试"
+            case .timedOut:
+                return "加载超时，请重试"
+            default:
+                break
+            }
+        }
+        return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+
+    private static func icon(for error: Error) -> String {
+        if let e = error as? MissAVError {
+            switch e {
+            case .challenge: return "exclamationmark.shield"
+            case .timeout: return "clock"
+            case .empty: return "film"
+            case .allDomainsFailed: return "server.rack"
+            case .searchFailed: return "magnifyingglass"
+            case .badURL: return "link.badge.xmark"
+            case .webViewBusy: return "hourglass"
+            case .http: return "wifi.exclamationmark"
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "wifi.slash"
+            case .timedOut:
+                return "clock"
+            case .cannotFindHost, .cannotConnectToHost:
+                return "server.rack"
+            default:
+                return "wifi.exclamationmark"
+            }
+        }
+        return "wifi.exclamationmark"
+    }
+}
+
+struct ChineseSubtitleBadge: View {
+    var body: some View {
+        Text("中字")
+            .font(.caption2)
+            .bold()
+            .foregroundColor(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Color.blue.opacity(0.85))
+            .cornerRadius(4)
     }
 }
 
@@ -340,10 +410,15 @@ struct VideoGridCard: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if card.uncensored {
-                    UncensoredBadge()
-                        .padding(6)
+                HStack(spacing: 4) {
+                    if card.uncensored {
+                        UncensoredBadge()
+                    }
+                    if card.hasChineseSubtitle {
+                        ChineseSubtitleBadge()
+                    }
                 }
+                .padding(6)
             }
             Text(card.title)
                 .font(.subheadline)
