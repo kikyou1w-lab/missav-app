@@ -1039,7 +1039,7 @@ actor MissAVClient {
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
               let html = String(data: data, encoding: .utf8),
-              let variantURL = extractStreamURL(html)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let variantURL = MissAVParse.extractStreamURL(html)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !variantURL.isEmpty
         else { return false }
         // 中字版给的还是原版流：站方回的 200 壳子，不是真的中字版。
