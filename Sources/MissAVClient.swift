@@ -1,0 +1,855 @@
+import Foundation
+import CryptoKit
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+// MARK: - 数据层说明
+//
+// App 内直连抓站，不走 Worker：服务器端出口 IP 全被站方拦（Worker 16/16 403、
+// curl 全 403），只有真手机网络 + iPhone Safari UA 这条路。
+// 拿到 403 / 挑战页时抛 MissAVError.challenge，调用方走 WKWebView 兜底
+// （WebViewHTMLFetcher，只取 HTML，不做主界面）。
+//
+// 广告要去掉、不保留：解析前先过 MissAVAdFilter，剔除广告块和推广内容，
+// 站上的广告不要留在 App 里。注意顺序：详情页的 m3u8 藏在 <script> 里，
+// 所以 parseDetail 先从原始 HTML 提 m3u8，再去广告解析其余字段。
+
+enum MissAVError: LocalizedError {
+    case challenge
+    case http(Int)
+    case badURL
+    case empty
+    case allDomainsFailed
+    case searchFailed
+    case webViewBusy
+    case timeout
+
+    var isChallenge: Bool {
+        if case .challenge = self { return true }
+        return false
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .challenge: return "站方验证，请稍后重试"
+        case .http(let code): return "网络错误 (\(code))"
+        case .badURL: return "地址错误"
+        case .empty: return "数据为空，请重试"
+        case .allDomainsFailed: return "源站暂时无法访问"
+        case .searchFailed: return "没有找到相关视频"
+        case .webViewBusy: return "页面加载中，请稍等"
+        case .timeout: return "加载超时，请重试"
+        }
+    }
+}
+
+// MARK: - 正则小工具（照 ikanmh 的 RX 思路自己写）
+
+enum MissAVRX {
+    /// 返回全部捕获组（[0] 是整个匹配，[1...] 是各分组），没匹配到返回 []
+    static func first(_ pattern: String, in text: String, options: NSRegularExpression.Options = []) -> [String?] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: options),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
+        else { return [] }
+        return groups(m, text)
+    }
+
+    static func all(_ pattern: String, in text: String, options: NSRegularExpression.Options = []) -> [[String?]] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return [] }
+        return re.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { groups($0, text) }
+    }
+
+    static func replace(_ pattern: String, in text: String, with template: String, options: NSRegularExpression.Options = []) -> String {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return text }
+        return re.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+    }
+
+    private static func groups(_ m: NSTextCheckingResult, _ text: String) -> [String?] {
+        (0..<m.numberOfRanges).map { i in
+            let r = m.range(at: i)
+            guard r.location != NSNotFound, let range = Range(r, in: text) else { return nil }
+            return String(text[range])
+        }
+    }
+}
+
+extension Array where Element == String? {
+    /// 取第 i 个捕获组，没有返回 nil
+    func g(_ i: Int) -> String? {
+        guard i < count else { return nil }
+        return self[i]
+    }
+}
+
+extension String {
+    /// 空串变 nil，方便 `clean(a) ?? clean(b) ?? ""` 这种链式回退
+    var nonEmpty: String? { isEmpty ? nil : self }
+}
+
+// MARK: - 文本工具
+
+enum MissAVText {
+    static func decodeEntities(_ s: String) -> String {
+        var r = s
+        r = r.replacingOccurrences(of: "&hellip;", with: "…")
+        r = r.replacingOccurrences(of: "&nbsp;", with: " ")
+        r = r.replacingOccurrences(of: "&amp;", with: "&")
+        r = r.replacingOccurrences(of: "&quot;", with: "\"")
+        r = r.replacingOccurrences(of: "&#39;", with: "'")
+        r = r.replacingOccurrences(of: "&#x27;", with: "'")
+        r = r.replacingOccurrences(of: "&apos;", with: "'")
+        r = r.replacingOccurrences(of: "&lt;", with: "<")
+        r = r.replacingOccurrences(of: "&gt;", with: ">")
+        // 数字实体 &#123; / &#x7b;
+        for groups in MissAVRX.all(#"&#(\d+);"#, in: r) {
+            if let n = groups.g(1), let v = Int(n), let scalar = UnicodeScalar(v) {
+                r = r.replacingOccurrences(of: "&#\(n);", with: String(scalar))
+            }
+        }
+        return r
+    }
+
+    static func stripTags(_ s: String) -> String {
+        decodeEntities(MissAVRX.replace(#"<[^>]*>"#, in: s, with: ""))
+    }
+
+    /// 去标签、解实体、空白折叠成一个空格并去首尾空白
+    static func clean(_ s: String?) -> String {
+        stripTags(s ?? "").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    /// 协议相对地址补 https，http 升 https；data: URI 和空串原样返回
+    static func normalizeHTTPS(_ u: String?) -> String {
+        guard var s = u?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return "" }
+        if s.hasPrefix("//") { s = "https:" + s }
+        else if s.hasPrefix("http://") { s = "https://" + s.dropFirst("http://".count) }
+        return s
+    }
+
+    /// 秒数转 H:MM:SS 或 M:SS
+    static func formatSeconds(_ seconds: Int) -> String {
+        guard seconds > 0 else { return "" }
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        let s = seconds % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+// MARK: - 去广告（MissAV 页面结构适配，自己重写）
+//
+// 站上的广告不要留在 App 里。解析入口（parseHome / parseList / parseDetail）
+// 都先过 stripAds：
+//   1. 整段删掉 <script> / <style> / <template> / <noscript> / <iframe>；
+//      广告脚本和外嵌广告框都在这里面。注意：详情页提 m3u8 必须在 stripAds
+//      之前做，m3u8 藏在 <script> 里，见 parseDetail。
+//   2. 整块删掉 class / id 含广告标记的元素（dplayer / ssp-placement /
+//      pgx-slot / pgx-card 等），用标签配对计数切整块，不只删开标签。
+//   3. 删掉指向站外的 <a>（missav.* / surrit.com 之外全是推广外链）。
+//   4. 推广文案过滤：标题、分区名、字段值命中推广词的直接丢弃（isPromo），
+//      推广卡片不进列表，推广分区不成节。
+
+enum MissAVAdFilter {
+    /// 广告块的 class / id 标记（MissAV 页面实测出现的几类 + 通用广告标记）。
+    /// 只按完整词匹配，不按 "card" 这种通用词匹配，避免误删视频卡片。
+    static let adClassMarkers = [
+        "dplayer", "ssp-placement", "pgx-slot", "pgx-card",
+        "advertisement", "adsbygoogle", "sponsored", "popunder",
+        "outbrain", "taboola", "ad-banner", "ad-container", "ad-slot",
+    ]
+
+    /// 推广文案关键词（标题 / 分区名 / 字段值命中即视为推广内容）。
+    static let promoKeywords = [
+        "广告", "赞助", "推广", "免费领取", "点击进入", "立即下载", "下载app",
+        "博彩", "赌场", "casino", "sponsor", "advertisement",
+        "澳门", "棋牌", "裸聊", "同城约", "约炮",
+    ]
+
+    /// 站内白名单域名：站内链接和 surrit 播放域名保留，其余外链视为推广
+    static let allowedHosts = ["missav.ai", "missav.ws", "missav123.com", "surrit.com"]
+
+    static func isPromo(_ s: String?) -> Bool {
+        guard let s, !s.isEmpty else { return false }
+        let lower = s.lowercased()
+        return promoKeywords.contains { lower.contains($0.lowercased()) }
+    }
+
+    static func stripAds(_ html: String) -> String {
+        var result = html
+        // 1. 脚本 / 样式 / 模板 / 兜底内容 / 内嵌框整段删
+        for tag in ["script", "style", "template", "noscript", "iframe"] {
+            result = MissAVRX.replace(
+                "(?s)<\(tag)\\b[^>]*>.*?</\(tag)\\s*>",
+                in: result, with: "",
+                options: [.caseInsensitive]
+            )
+        }
+        // 2. 广告标记元素整块删
+        result = removeAdElements(result)
+        // 3. 站外推广链接整段删（白名单域名之外）
+        result = MissAVRX.replace(
+            "(?s)<a\\b[^>]*href=\"https?://(?!(?:[a-z0-9-]+\\.)*(?:missav\\.ai|missav\\.ws|missav123\\.com|surrit\\.com))[^\\\"]*\"[^>]*>.*?</a>",
+            in: result, with: "",
+            options: [.caseInsensitive]
+        )
+        return result
+    }
+
+    /// 删掉 class / id 含广告标记的元素整块（开标签到配对的闭标签）。
+    static func removeAdElements(_ html: String) -> String {
+        var result = html
+        let marker = adClassMarkers.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pattern = "<(div|section|aside|span|a)\\b[^>]*\\b(?:class|id)\\s*=\\s*\"[^\"]*(?:\(marker))[^\"]*\"[^>]*>"
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return result }
+        let matches = re.matches(in: result, range: NSRange(result.startIndex..., in: result))
+        // 从后往前删，前面匹配的 range 不失效
+        for m in matches.reversed() {
+            guard let tagRange = Range(m.range(at: 1), in: result),
+                  let openRange = Range(m.range, in: result) else { continue }
+            let tag = String(result[tagRange]).lowercased()
+            if let end = endOfElement(in: result, tag: tag, from: openRange.upperBound) {
+                result.removeSubrange(openRange.lowerBound..<end)
+            } else {
+                result.removeSubrange(openRange)
+            }
+        }
+        return result
+    }
+
+    /// 从 from 开始按同名标签配对计数，找到闭标签结束位置；没闭合返回 nil
+    private static func endOfElement(in html: String, tag: String, from: String.Index) -> String.Index? {
+        guard let openRe = try? NSRegularExpression(pattern: "<\(tag)(?:\\s[^>]*)?>", options: [.caseInsensitive]),
+              let closeRe = try? NSRegularExpression(pattern: "</\(tag)\\s*>", options: [.caseInsensitive])
+        else { return nil }
+        var depth = 1
+        var idx = from
+        while idx < html.endIndex {
+            let rest = NSRange(idx..., in: html)
+            let nextOpen = openRe.firstMatch(in: html, range: rest)
+            let nextClose = closeRe.firstMatch(in: html, range: rest)
+            let openLoc = nextOpen.map { $0.range.location } ?? Int.max
+            let closeLoc = nextClose.map { $0.range.location } ?? Int.max
+            if closeLoc == Int.max && openLoc == Int.max { return nil }
+            if openLoc < closeLoc, let open = nextOpen, let openRange = Range(open.range, in: html) {
+                // 自闭合 <tag ... /> 不计深度
+                if !html[openRange].hasSuffix("/>") { depth += 1 }
+                idx = openRange.upperBound
+            } else if let close = nextClose, let closeRange = Range(close.range, in: html) {
+                depth -= 1
+                idx = closeRange.upperBound
+                if depth == 0 { return idx }
+            } else {
+                return nil
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - 站内 HTML 解析
+
+enum MissAVParse {
+    // MARK: 编号
+
+    /// 变体后缀：-english-subtitle（英字版）、-uncensored-leak（无码流出版）
+    static let variantSuffixes = ["-uncensored-leak", "-english-subtitle"]
+
+    /// 去掉变体后缀，返回（基础编号小写，是否无码流出）
+    static func baseCode(_ code: String) -> (base: String, uncensoredLeak: Bool) {
+        var c = code.lowercased()
+        var leak = false
+        for suffix in variantSuffixes {
+            if c.hasSuffix(suffix) {
+                if suffix == "-uncensored-leak" { leak = true }
+                c = String(c.dropLast(suffix.count))
+                break
+            }
+        }
+        return (c, leak)
+    }
+
+    /// 关键词去横杠小写后当编号试详情：dldss576 -> dldss-576（在末尾数字串前补横杠）
+    static func dashBeforeTrailingDigits(_ code: String) -> String? {
+        guard let range = code.range(of: #"\d+$"#, options: .regularExpression) else { return nil }
+        let head = String(code[..<range.lowerBound])
+        guard !head.isEmpty, !head.hasSuffix("-") else { return nil }
+        return head + "-" + String(code[range])
+    }
+
+    /// 输入可能是完整地址 / 语言前缀 / 带横杠编号，统一取最后一段小写编号
+    static func normalizeCode(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let q = s.firstIndex(of: "?") { s = String(s[..<q]) }
+        if let h = s.firstIndex(of: "#") { s = String(s[..<h]) }
+        if s.contains("/") { s = s.split(separator: "/").last.map(String.init) ?? s }
+        if ["en", "zh", "ja", "ko"].contains(s) { return "" }
+        return s
+    }
+
+    // MARK: 元信息
+
+    static func metaContent(_ html: String, property: String) -> String {
+        MissAVText.clean(
+            MissAVRX.first(#"<meta[^>]*property="\#(property)"[^>]*content="([^"]*)""#, in: html).g(1)
+            ?? MissAVRX.first(#"<meta[^>]*content="([^"]*)"[^>]*property="\#(property)""#, in: html).g(1)
+        )
+    }
+
+    static func metaName(_ html: String, name: String) -> String {
+        MissAVText.clean(
+            MissAVRX.first(#"<meta[^>]*name="\#(name)"[^>]*content="([^"]*)""#, in: html).g(1)
+            ?? MissAVRX.first(#"<meta[^>]*content="([^"]*)"[^>]*name="\#(name)""#, in: html).g(1)
+        )
+    }
+
+    /// 详情页字段：找到 label 文本，取到所在小块结束前的内容，提 <a> 文本；
+    /// 没有 <a> 则取冒号后的纯文本。推广文案直接过滤掉。
+    static func fieldValues(_ html: String, label: String) -> [String] {
+        let labels = ["Release date", "Code", "Title", "Actress", "Genre", "Series", "Maker", "Director", "Label"]
+        guard let labelRange = html.range(of: label, options: .caseInsensitive) else { return [] }
+        let tail = String(html[labelRange.upperBound...])
+        var window = String(tail.prefix(3000))
+        // 截到本字段所在小块结束：四个闭标签里位置最早的那个
+        let closers = ["</div>", "</li>", "</tr>", "</section>"]
+        var cutAt: String.Index? = nil
+        for closer in closers {
+            if let r = window.range(of: closer, options: .caseInsensitive) {
+                if cutAt == nil || r.lowerBound < cutAt! { cutAt = r.lowerBound }
+            }
+        }
+        if let cutAt { window = String(window[..<cutAt]) }
+        // 再截到下一个已知字段 label（防止小块没闭合时串到下一字段）
+        for other in labels where other.lowercased() != label.lowercased() {
+            if let r = window.range(of: other, options: .caseInsensitive) {
+                window = String(window[..<r.lowerBound])
+            }
+        }
+        let links = MissAVRX.all(#"<a\b[^>]*>([\s\S]*?)</a>"#, in: window)
+            .map { MissAVText.clean($0.g(1)) }
+            .filter { !$0.isEmpty && !MissAVAdFilter.isPromo($0) }
+        if !links.isEmpty { return links }
+        var text = MissAVText.clean(window)
+        if let colon = text.firstIndex(of: ":") ?? text.firstIndex(of: "：") {
+            text = MissAVText.clean(String(text[text.index(after: colon)...]))
+        }
+        guard !text.isEmpty, !MissAVAdFilter.isPromo(text) else { return [] }
+        return [text]
+    }
+
+    // MARK: 列表卡片
+
+    /// 详情链接：/{语言}/{编号}，前缀 /dm265/ 可变，按 href 原样取。
+    /// 编号必须含数字（DLDSS-576、SIRO-5778、FC2-PPV-1234567），
+    /// 这样 /en/genres/...、/en/actresses/Yukine-Nagasaki 这类无数字 slug 自动排除。
+    static let detailLinkPattern = #"href="((?:/dm\d+)?/(?:en|zh|ja|ko)/([a-z0-9]+(?:-[a-z0-9]+)*))[^"]*""#
+
+    static func parseCard(linkGroups: [String?], chunk: String) -> VideoCard? {
+        guard let path = linkGroups.g(1), var rawCode = linkGroups.g(2) else { return nil }
+        rawCode = rawCode.lowercased()
+        guard rawCode.rangeOfCharacter(from: .decimalDigits) != nil else { return nil }
+        let (id, leak) = baseCode(rawCode)
+        guard !id.isEmpty else { return nil }
+        // 时长：卡片上的 H:MM:SS 或 M:SS
+        let duration = MissAVRX.first(#"(\d{1,2}:\d{2}:\d{2}|\d{1,2}:\d{2})"#, in: chunk).g(1) ?? ""
+        // 标题：链接的 title 属性优先；没有就扫 chunk 里所有 <a> 的内文，
+        // 取第一个非空的（封面 <a> 里只有 <img>，内文为空，要跳过它取标题 <a>）。
+        // 角标文字（Uncensored / 無碼）和时长串不算标题。
+        var title = ""
+        for groups in MissAVRX.all(#"title="([^"]*)""#, in: chunk) {
+            let t = MissAVText.clean(groups.g(1))
+            if !t.isEmpty { title = t; break }
+        }
+        if title.isEmpty {
+            for groups in MissAVRX.all(#"<a\b[^>]*>([\s\S]*?)</a>"#, in: chunk) {
+                var t = MissAVText.clean(groups.g(1))
+                if !duration.isEmpty { t = MissAVText.clean(t.replacingOccurrences(of: duration, with: "")) }
+                if t.isEmpty || t == "Uncensored" || t == "無碼" || t == "无码" { continue }
+                title = t
+                break
+            }
+        }
+        guard !title.isEmpty, !MissAVAdFilter.isPromo(title) else { return nil }
+        // 封面：卡片图是懒加载，取 data-src / data-original / src；1px 占位和 data: URI 不要
+        var cover = ""
+        for groups in MissAVRX.all(#"(?:data-src|data-original|src)\s*=\s*"([^"]+)""#, in: chunk) {
+            guard let u = groups.g(1), !u.isEmpty else { continue }
+            if u.hasPrefix("data:") { continue }
+            let lower = u.lowercased()
+            if lower.contains("placeholder") || lower.contains("blank") || lower.contains("1px") { continue }
+            if lower.contains(".gif") && !lower.contains("thumb") { continue }
+            cover = MissAVText.normalizeHTTPS(u)
+            break
+        }
+        let uncensored = leak
+            || chunk.range(of: "Uncensored", options: .caseInsensitive) != nil
+            || chunk.contains("無碼") || chunk.contains("无码")
+        return VideoCard(
+            id: id, code: id.uppercased(), title: title, cover: cover,
+            duration: duration, uncensored: uncensored, detailPath: path
+        )
+    }
+
+    /// 整页抓卡片：先去广告，再按详情链接切段解析，去重。空页返回 []，由调用方抛 empty。
+    /// 直接用正则匹配的 range 定位（不用字符串查找，同一 href 出现两次时也不会错位）。
+    static func parseList(html: String) -> [VideoCard] {
+        let cleanHTML = MissAVAdFilter.stripAds(html)
+        guard let re = try? NSRegularExpression(pattern: detailLinkPattern) else { return [] }
+        let matches = re.matches(in: cleanHTML, range: NSRange(cleanHTML.startIndex..., in: cleanHTML))
+        var out: [VideoCard] = []
+        var seen = Set<String>()
+        for (idx, m) in matches.enumerated() {
+            guard let matchRange = Range(m.range, in: cleanHTML) else { continue }
+            let groups: [String?] = (0..<m.numberOfRanges).map { i in
+                let r = m.range(at: i)
+                guard r.location != NSNotFound, let range = Range(r, in: cleanHTML) else { return nil }
+                return String(cleanHTML[range])
+            }
+            // 每个链接取从它开始到下一个链接之前的一段当 chunk（封面 / 时长 / 角标都在附近）
+            let start = matchRange.lowerBound
+            let end: String.Index
+            if idx + 1 < matches.count, let nextRange = Range(matches[idx + 1].range, in: cleanHTML) {
+                end = nextRange.lowerBound
+            } else {
+                end = cleanHTML.index(start, offsetBy: min(4000, cleanHTML.distance(from: start, to: cleanHTML.endIndex)))
+            }
+            let chunk = String(cleanHTML[start..<end])
+            if let card = parseCard(linkGroups: groups, chunk: chunk), !seen.contains(card.id) {
+                seen.insert(card.id)
+                out.append(card)
+            }
+        }
+        return out
+    }
+
+    // MARK: 首页
+
+    /// 分区标题中英映射：中文归一成英文 canonical，未知分区保留原名
+    static func canonicalSectionTitle(_ raw: String) -> String {
+        switch raw {
+        case "推薦", "推荐": return "Recommended for you"
+        case "新作": return "New Releases"
+        case "最近更新": return "Recent update"
+        case "無碼", "无码": return "Uncensored"
+        case "隨機", "随机": return "Random"
+        default: return raw
+        }
+    }
+
+    /// 已知分区名（中英文都认：Recommended/推薦、New Releases/新作、
+    /// Recent update/最近更新、Uncensored/無碼、Random/隨機、Creampie、
+    /// Big Breasts、Wife 等）；未知分区有卡片也保留为一节，见 parseHome。
+    static func parseHome(html: String) -> HomeResponse {
+        let cleanHTML = MissAVAdFilter.stripAds(html)
+        // 按 h1/h2/h3 切段：每个标题起一节，到下一个标题为止
+        let headings = MissAVRX.all(#"<h[123][^>]*>([\s\S]*?)</h[123]>"#, in: cleanHTML)
+        var sections: [HomeSection] = []
+        if !headings.isEmpty {
+            // 标题在原文中的位置
+            var bounds: [(title: String, start: String.Index, end: String.Index)] = []
+            var searchFrom = cleanHTML.startIndex
+            for h in headings {
+                guard let raw = h.g(1) else { continue }
+                let title = MissAVText.clean(raw)
+                guard !title.isEmpty,
+                      let r = cleanHTML.range(of: raw, range: searchFrom..<cleanHTML.endIndex) ?? cleanHTML.range(of: title, range: searchFrom..<cleanHTML.endIndex)
+                else { continue }
+                bounds.append((title: title, start: r.lowerBound, end: r.upperBound))
+                searchFrom = r.upperBound
+            }
+            for (idx, b) in bounds.enumerated() {
+                let segEnd = idx + 1 < bounds.count ? bounds[idx + 1].start : cleanHTML.endIndex
+                let segment = String(cleanHTML[b.end..<segEnd])
+                let items = parseList(html: segment)
+                guard !items.isEmpty else { continue }
+                let title = canonicalSectionTitle(b.title)
+                guard !MissAVAdFilter.isPromo(title) else { continue }
+                if let existing = sections.firstIndex(where: { $0.title == title }) {
+                    var merged = sections[existing].items
+                    var seen = Set(merged.map { $0.id })
+                    for item in items where !seen.contains(item.id) {
+                        seen.insert(item.id)
+                        merged.append(item)
+                    }
+                    sections[existing].items = merged
+                } else {
+                    sections.append(HomeSection(title: title, items: items))
+                }
+            }
+        }
+        // 兜底：没切出任何节但整页有卡片，整页算一节
+        if sections.isEmpty {
+            let items = parseList(html: cleanHTML)
+            if !items.isEmpty {
+                sections.append(HomeSection(title: "Recommended for you", items: items))
+            }
+        }
+        return HomeResponse(sections: sections)
+    }
+
+    // MARK: m3u8 三级回退（只从公开方法重写，未用真实 HTML 验证）
+
+    /// 1）混淆 JS：'m3u8|...|video，捕获组按 | 切分倒序拼
+    ///    https://surrit.com/{uuid}/playlist.m3u8
+    ///    例 'm3u8|0469e7e38d84|9343|488f|4161|88c7e9f6|com|surrit|https|video
+    ///    -> https://surrit.com/88c7e9f6-4161-488f-9343-0469e7e38d84/playlist.m3u8
+    static func streamURLFromObfuscatedJS(_ html: String) -> String? {
+        guard let group = MissAVRX.first(#"'m3u8(.*?)video"#, in: html).g(1) else { return nil }
+        // 注意：Swift 的 split 默认丢空串，Python 的 split("|") 会保留；
+        // 这里必须保留空串，否则倒序后的下标全错位。
+        let rawParts = group.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        let arr = Array(rawParts.reversed())
+        // 标准形：捕获组首尾是 "|"，倒序后下标 1..8 有效
+        // （["", "https", "surrit", "com", uuid5...uuid1, ""]）
+        if arr.count >= 9, arr[1] == "http" || arr[1] == "https" {
+            let uuid = arr[4...8].joined(separator: "-")
+            guard uuid.range(of: #"^[0-9a-fA-F-]+$"#, options: .regularExpression) != nil else { return nil }
+            return "\(arr[1])://\(arr[2]).\(arr[3])/\(uuid)/playlist.m3u8"
+        }
+        // 宽松形：首尾没有 "|"，倒序后下标 0..7 有效
+        if arr.count >= 8, arr[0] == "http" || arr[0] == "https" {
+            let uuid = arr[3...7].joined(separator: "-")
+            guard uuid.range(of: #"^[0-9a-fA-F-]+$"#, options: .regularExpression) != nil else { return nil }
+            return "\(arr[0])://\(arr[1]).\(arr[2])/\(uuid)/playlist.m3u8"
+        }
+        return nil
+    }
+
+    /// 2）直接找 https?://....m3u8（优先 surrit.com 的）
+    static func streamURLFromDirectLink(_ html: String) -> String? {
+        let flat = html.replacingOccurrences(of: #"\\\/"#, with: "/")
+        let all = MissAVRX.all(#"https?://[^\s\"'<>]+\.m3u8(?:\?[^\s\"'<>]*)?"#, in: flat)
+            .compactMap { $0.g(0) }
+            .map { MissAVText.normalizeHTTPS($0) }
+        if let surrit = all.first(where: { $0.contains("surrit.com") }) { return surrit }
+        return all.first
+    }
+
+    /// 3）找 surrit.com/{uuid}/，拼 playlist.m3u8
+    static func streamURLFromSurritPath(_ html: String) -> String? {
+        let flat = html.replacingOccurrences(of: #"\\\/"#, with: "/")
+        guard let uuid = MissAVRX.first(#"surrit\.com/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"#, in: flat).g(1)
+        else { return nil }
+        return "https://surrit.com/\(uuid)/playlist.m3u8"
+    }
+
+    static func extractStreamURL(_ html: String) -> String? {
+        streamURLFromObfuscatedJS(html)
+            ?? streamURLFromDirectLink(html)
+            ?? streamURLFromSurritPath(html)
+    }
+
+    // MARK: 详情
+
+    /// 详情页解析。注意：m3u8 必须先从原始 HTML 提（它在 <script> 里），
+    /// 再去广告解析其余字段；详情页没有相关视频区块，不解析相关视频。
+    static func parseDetail(html: String, code: String) -> VideoDetail {
+        let streamURL = extractStreamURL(html)
+        let cleanHTML = MissAVAdFilter.stripAds(html)
+        let (id, leak) = baseCode(normalizeCode(code))
+        let displayCode = MissAVText.clean(fieldValues(cleanHTML, label: "Code").first).nonEmpty ?? id.uppercased()
+
+        // 标题：og:title -> twitter:title -> h1，去掉站名后缀
+        var title = metaContent(cleanHTML, property: "og:title").nonEmpty
+            ?? metaName(cleanHTML, name: "twitter:title").nonEmpty
+            ?? MissAVText.clean(MissAVRX.first(#"<h1[^>]*>([\s\S]*?)</h1>"#, in: cleanHTML).g(1)).nonEmpty
+            ?? ""
+        title = MissAVRX.replace(#"\s*[-|]\s*MissAV\s*$"#, in: title, with: "")
+        title = MissAVRX.replace(#"^MissAV\s*[-|]\s*"#, in: title, with: "")
+        title = MissAVText.clean(title)
+        if MissAVAdFilter.isPromo(title) { title = "" }
+
+        // 封面：og:image -> twitter:image -> video[data-poster]；卡片图是 1px 占位，不用它
+        var cover = metaContent(cleanHTML, property: "og:image").nonEmpty
+            ?? metaName(cleanHTML, name: "twitter:image").nonEmpty
+            ?? MissAVText.clean(MissAVRX.first(#"<video\b[^>]*data-poster="([^"]*)""#, in: cleanHTML).g(1)).nonEmpty
+            ?? ""
+        cover = MissAVText.normalizeHTTPS(cover)
+        if cover.hasPrefix("data:") { cover = "" }
+
+        // 发布日期：og:video:release_date -> <time datetime> -> "Release date" 字段
+        var releaseDate = metaContent(cleanHTML, property: "og:video:release_date")
+        if releaseDate.isEmpty {
+            releaseDate = MissAVText.clean(
+                MissAVRX.first(#"<time\b[^>]*datetime="(\d{4}-\d{2}-\d{2})"#, in: cleanHTML).g(1)
+            )
+        }
+        if releaseDate.isEmpty {
+            releaseDate = fieldValues(cleanHTML, label: "Release date").first ?? ""
+        }
+        if MissAVRX.first(#"^(\d{4}-\d{2}-\d{2})"#, in: releaseDate).g(1) == nil,
+           let d = MissAVRX.first(#"(\d{4}-\d{2}-\d{2})"#, in: releaseDate).g(1) {
+            releaseDate = d
+        }
+
+        // 时长：详情页文本里没有时长，只看 og:video:duration / 播放器时间；取不到留空
+        var duration = ""
+        if let secStr = metaContent(cleanHTML, property: "og:video:duration").nonEmpty,
+           let sec = Int(secStr) {
+            duration = MissAVText.formatSeconds(sec)
+        }
+        if duration.isEmpty {
+            duration = MissAVText.clean(
+                MissAVRX.first(#"class="[^"]*plyr__time--duration[^"]*"[^>]*>([^<]*)<"#, in: cleanHTML).g(1)
+            )
+        }
+        if duration.isEmpty,
+           let max = MissAVRX.first(#"data-plyr=['"]seek['"][^>]*aria-valuemax="(\d+)""#, in: cleanHTML).g(1),
+           let sec = Int(max) {
+            duration = MissAVText.formatSeconds(sec)
+        }
+
+        let actress = fieldValues(cleanHTML, label: "Actress")
+        let genres = fieldValues(cleanHTML, label: "Genre")
+        let series = fieldValues(cleanHTML, label: "Series").first ?? ""
+        let maker = fieldValues(cleanHTML, label: "Maker").first ?? ""
+        let director = fieldValues(cleanHTML, label: "Director").first ?? ""
+        let label = fieldValues(cleanHTML, label: "Label").first ?? ""
+
+        let uncensored = leak
+            || genres.contains { $0.range(of: "Uncensored", options: .caseInsensitive) != nil }
+            || cleanHTML.range(of: "Uncensored", options: .caseInsensitive) != nil
+
+        return VideoDetail(
+            id: id,
+            code: displayCode.isEmpty ? id.uppercased() : displayCode,
+            title: title,
+            cover: cover,
+            duration: duration,
+            uncensored: uncensored,
+            detailPath: "/en/\(id)",
+            releaseDate: releaseDate,
+            actress: actress,
+            genres: genres,
+            series: series,
+            maker: maker,
+            director: director,
+            label: label,
+            streamURL: streamURL,
+            streamFound: streamURL != nil
+        )
+    }
+}
+
+// MARK: - 直连客户端
+
+actor MissAVClient {
+    static let shared = MissAVClient()
+
+    /// iPhone Safari iOS 17 UA（桌面 UA 会拿到另一套版面，解析会错）
+    static let iPhoneUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+    /// 同站域名只写一处，按顺序试
+    static let hosts = ["missav.ai", "missav.ws", "missav123.com"]
+
+    /// 上次成功的域名下标，下次先试它
+    private var hostIndex = 0
+
+    /// 挑战页特征：Cloudflare Just a moment / Attention Required
+    static let challengeMarkers = ["just a moment", "attention required", "challenges.cloudflare.com", "cf-challenge"]
+
+    static func isChallengeHTML(_ html: String) -> Bool {
+        let lower = html.lowercased()
+        return challengeMarkers.contains { lower.contains($0) }
+    }
+
+    // MARK: 抓取
+
+    /// 单次请求，不重试；失败由调用方换域名
+    private func download(urlString: String) async throws -> String {
+        guard let url = URL(string: urlString) else { throw MissAVError.badURL }
+        var request = URLRequest(url: url)
+        request.setValue(Self.iPhoneUA, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw MissAVError.http(-1) }
+        if http.statusCode == 403 { throw MissAVError.challenge }
+        guard 200..<300 ~= http.statusCode else { throw MissAVError.http(http.statusCode) }
+        let html: String
+        if let s = String(data: data, encoding: .utf8) { html = s }
+        else { html = String(decoding: data, as: UTF8.self) }
+        if Self.isChallengeHTML(html) { throw MissAVError.challenge }
+        return html
+    }
+
+    /// 按域名顺序抓一个 path，成功就记住这个域名
+    func fetchHTML(path: String) async throws -> String {
+        let p = path.hasPrefix("/") ? path : "/" + path
+        var lastError: Error = MissAVError.allDomainsFailed
+        for attempt in 0..<Self.hosts.count {
+            let host = Self.hosts[(hostIndex + attempt) % Self.hosts.count]
+            do {
+                let html = try await download(urlString: "https://\(host)\(p)")
+                hostIndex = (hostIndex + attempt) % Self.hosts.count
+                return html
+            } catch {
+                lastError = error
+                // 挑战页是站方拦当前出口，换域名也大概率一样，但仍按序试完再报
+                if let e = error as? MissAVError, e.isChallenge, attempt == Self.hosts.count - 1 {
+                    throw MissAVError.challenge
+                }
+            }
+        }
+        throw lastError
+    }
+
+    /// WKWebView 兜底取 HTML：challenge 时 View 层调这个。
+    /// 403 / 挑战页的 HTML 也原样返回，让解析层判断，不在这里抛错；
+    /// 只有 WebView 本身加载失败（超时等）才抛错。
+    func fetchHTMLViaWebView(path: String) async throws -> String {
+        let p = path.hasPrefix("/") ? path : "/" + path
+        let host = Self.hosts[hostIndex]
+        guard let url = URL(string: "https://\(host)\(p)") else { throw MissAVError.badURL }
+        return try await WebViewHTMLFetcher.shared.fetchHTML(url: url)
+    }
+
+    /// 先 URLSession 直连；被 403 / 挑战页拦住时，自动用 WKWebView 兜底取 HTML
+    ///（真浏览器能过验证，WKWebView 有望同样过）。WebView 也失败才往上抛错。
+    private func fetchHTMLWithFallback(path: String) async throws -> String {
+        do {
+            return try await fetchHTML(path: path)
+        } catch let e as MissAVError where e.isChallenge {
+            return try await fetchHTMLViaWebView(path: path)
+        }
+    }
+
+    // MARK: 4 个接口
+
+    func home(language: String = "en") async throws -> HomeResponse {
+        let html = try await fetchHTMLWithFallback(path: "/\(language)")
+        let parsed = MissAVParse.parseHome(html: html)
+        guard !parsed.isEmpty else { throw MissAVError.empty }
+        return parsed
+    }
+
+    func list(path: String, page: Int = 1) async throws -> ListResponse {
+        var p = path.hasPrefix("/") ? path : "/" + path
+        if page > 1 {
+            p += p.contains("?") ? "&page=\(page)" : "?page=\(page)"
+        }
+        let html = try await fetchHTMLWithFallback(path: p)
+        let items = MissAVParse.parseList(html: html)
+        guard !items.isEmpty else { throw MissAVError.empty }
+        // 每页 12 条：满页或有下一页链接都算还有更多
+        let hasMore = items.count >= 12
+            || html.contains("?page=\(page + 1)")
+            || html.contains("&page=\(page + 1)")
+        return ListResponse(list: items, page: page, hasMore: hasMore)
+    }
+
+    func detail(code: String, language: String = "en") async throws -> VideoDetail {
+        let normalized = MissAVParse.normalizeCode(code)
+        guard !normalized.isEmpty else { throw MissAVError.badURL }
+        let html = try await fetchHTMLWithFallback(path: "/\(language)/\(normalized)")
+        let parsed = MissAVParse.parseDetail(html: html, code: normalized)
+        guard !parsed.title.isEmpty || !parsed.actress.isEmpty || !parsed.genres.isEmpty || parsed.streamFound
+        else { throw MissAVError.empty }
+        return parsed
+    }
+
+    func search(keyword: String) async throws -> SearchResponse {
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { throw MissAVError.searchFailed }
+        // 1）先试 Recombee 搜索
+        do {
+            let list = try await searchViaRecombee(keyword: kw)
+            if !list.isEmpty { return SearchResponse(keyword: kw, list: list) }
+        } catch {
+            // 失败就走编号直查；challenge 不会在这里出现（Recombee 不走站方页面）
+        }
+        // 2）编号直查：关键词去横杠小写后当 code 试详情，成功即返回单条
+        var candidates: [String] = []
+        let lowered = kw.lowercased()
+        candidates.append(lowered)
+        let compact = lowered.replacingOccurrences(of: "-", with: "").replacingOccurrences(of: " ", with: "")
+        if compact != lowered, !candidates.contains(compact) { candidates.append(compact) }
+        if let dashed = MissAVParse.dashBeforeTrailingDigits(compact), !candidates.contains(dashed) {
+            candidates.append(dashed)
+        }
+        for code in candidates {
+            guard !code.isEmpty else { continue }
+            do {
+                let d = try await detail(code: code)
+                return SearchResponse(keyword: kw, list: [d.card])
+            } catch {
+                // 挑战页直接往上抛，调用方走 WebView 兜底，不再换候选试
+                if let e = error as? MissAVError, e.isChallenge { throw error }
+                continue
+            }
+        }
+        // 再失败抛错，不要编假结果
+        throw MissAVError.searchFailed
+    }
+
+    // MARK: Recombee 搜索（匿名 id + HMAC-SHA1 签名 POST）
+
+    static let recombeeHost = "client-rapi-missav.recombee.com"
+    static let recombeeDatabase = "missav-default"
+
+    /// 站方公开前端 token（unofficial-api-for-missav 库里的 PUBLIC_TOKEN）。
+    /// 注意：本机工具输出里该值被打码，拿不到原文，这里留空占位——
+    /// 为空时 searchViaRecombee 直接失败、search 走编号直查，不编造 token。
+    /// 填入真实 token 后 Recombee 搜索即生效。
+    static let recombeePublicToken = ""
+
+    private static func hmacSHA1Hex(key: String, message: String) -> String {
+        let symmetricKey = SymmetricKey(data: Data(key.utf8))
+        let code = HMAC<Insecure.SHA1>.authenticationCode(for: Data(message.utf8), using: symmetricKey)
+        return Data(code).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Recombee 返回的 id 列表转卡片。标题 / 封面只取 returnProperties 里
+    /// 有的值，取不到就用编号大写当标题、封面留空，不编造。
+    private func searchViaRecombee(keyword: String, count: Int = 24) async throws -> [VideoCard] {
+        guard !Self.recombeePublicToken.isEmpty else { throw MissAVError.searchFailed }
+        let userId = "anon_" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16))
+        let path = "/search/users/\(userId)/items/"
+        let ts = Int(Date().timeIntervalSince1970)
+        let unsigned = "/\(Self.recombeeDatabase)\(path)?frontend_timestamp=\(ts)"
+        let sig = Self.hmacSHA1Hex(key: Self.recombeePublicToken, message: unsigned)
+        guard let url = URL(string: "https://\(Self.recombeeHost)\(unsigned)&frontend_sign=\(sig)") else {
+            throw MissAVError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://missav.ws", forHTTPHeaderField: "Origin")
+        request.setValue("https://missav.ws/", forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 15
+        let body: [String: Any] = [
+            "searchQuery": keyword,
+            "count": count,
+            "cascadeCreate": true,
+            "returnProperties": true,
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
+            throw MissAVError.http((response as? HTTPURLResponse)?.statusCode ?? -1)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let recomms = json["recomms"] as? [[String: Any]]
+        else { throw MissAVError.searchFailed }
+        var out: [VideoCard] = []
+        var seen = Set<String>()
+        for item in recomms {
+            guard let rawId = item["id"] as? String else { continue }
+            let (id, _) = MissAVParse.baseCode(MissAVParse.normalizeCode(rawId))
+            guard !id.isEmpty, !seen.contains(id) else { continue }
+            seen.insert(id)
+            let values = item["values"] as? [String: Any]
+            let title = (values?["title"] as? String).flatMap { MissAVText.clean($0).nonEmpty }
+                ?? id.uppercased()
+            let cover = MissAVText.normalizeHTTPS(
+                (values?["thumbnail"] as? String)
+                    ?? (values?["image"] as? String)
+                    ?? (values?["og:image"] as? String)
+            )
+            out.append(VideoCard(id: id, code: id.uppercased(), title: title, cover: cover, detailPath: "/en/\(id)"))
+        }
+        return out
+    }
+}
