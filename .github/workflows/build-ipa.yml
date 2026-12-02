@@ -1,0 +1,43 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build app (unsigned)
+        run: |
+          xcodebuild -project Missav.xcodeproj -scheme Missav \
+            -sdk iphoneos -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/MissAV.app"
+          test -d "$APP_PATH" || { echo "App not found at $APP_PATH"; find build -name "*.app" -type d; exit 1; }
+          test -f "$APP_PATH/Assets.car" || { echo "Assets.car missing"; ls -la "$APP_PATH"; exit 1; }
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r MissAV-unsigned.ipa Payload
+          ls -lh MissAV-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MissAV-unsigned-ipa
+          path: MissAV-unsigned.ipa
+          if-no-files-found: error
