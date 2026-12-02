@@ -5,7 +5,7 @@ struct SearchView: View {
     @State private var results: [VideoCard] = []
     @State private var searched = false
     @State private var loading = false
-    @State private var error: String?
+    @State private var error: Error?
 
     var body: some View {
         NavigationStack {
@@ -23,7 +23,7 @@ struct SearchView: View {
                     if loading {
                         LoadingView()
                     } else if let error {
-                        ErrorView(message: error) { search() }
+                        ErrorView(error: error) { search() }
                     } else if searched {
                         if results.isEmpty {
                             EmptyState(icon: "magnifyingglass", message: "没有找到相关视频，换个关键词试试")
@@ -47,7 +47,7 @@ struct SearchView: View {
             }
             .navigationTitle("搜索")
             .navigationDestination(for: VideoCard.self) { card in
-                VideoDetailView(card: card)
+                VideoDetailView(card: card, autoplay: true)
             }
         }
     }
@@ -62,7 +62,7 @@ struct SearchView: View {
                 results = try await MissAVClient.shared.search(keyword: kw).list
                 error = nil
             } catch {
-                self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.error = error
             }
             loading = false
         }

@@ -42,6 +42,21 @@ struct PlayerView: View {
     @State private var dragInProgress = false
     @State private var dragStartBrightness: CGFloat = 0
     @State private var dragStartVolume: Float = 0
+    /// 卡顿缓冲中（播放器在等数据，不是用户暂停）
+    @State private var isBuffering = false
+    /// 当前 item 加载失败（地址失效 / 网络断了），显示重试而不是一直转圈
+    @State private var playFailed = false
+    /// 重建播放器时从这里续播（失败重试 / 切中字版都不断位置）
+    @State private var resumePosition: Double?
+    /// 等新 item readyToPlay 再 seek+play 的任务：换地址 / 建播放器时用，
+    /// 避免同步 replace+seek+play 把播放器卡在黑屏 0:00。
+    @State private var readyTask: Task<Void, Never>?
+    /// 当前 item 的加载错误（item.error），失败时显示给用户看，不只写“请重试”。
+    @State private var playError: String?
+    /// 卡死看门狗：rate>0 但 currentTime 不动多久了 / 上次看到的时间 / 是否已自动重建过一次
+    @State private var stallSince: Date?
+    @State private var stallLastTime: Double = -1
+    @State private var stallRebuilt = false
 
     var hasStream: Bool {
         guard let url = detail.streamURL, !url.isEmpty else { return false }
@@ -67,6 +82,35 @@ struct PlayerView: View {
                     if didEnd {
                         replayButton
                     }
+                    if isBuffering && !didEnd && !playFailed {
+                        VStack(spacing: 8) {
+                            ProgressView()
+                                .tint(.white)
+                            Text("缓冲中…")
+                                .font(.caption)
+                                .foregroundColor(.white)
+                        }
+                    }
+                    if playFailed {
+                        VStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.title2)
+                                .foregroundColor(.white)
+                            Text("播放失败，请重试")
+                                .font(.subheadline)
+                                .foregroundColor(.white)
+                            if let playError {
+                                Text(playError)
+                                    .font(.caption)
+                                    .foregroundColor(.white.opacity(0.7))
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                            }
+                            Button("重试") { rebuildPlayer() }
+                                .buttonStyle(.bordered)
+                                .tint(.white)
+                        }
+                    }
                     if let hud {
                         PlayerHUDView(hud: hud)
                             .allowsHitTesting(false)
@@ -87,7 +131,13 @@ struct PlayerView: View {
                 setupPiP()
             }
         }
-        .onChange(of: detail.streamURL) { _ in setupPlayerIfNeeded() }
+        .onChange(of: detail.streamURL) { _, _ in
+            if player == nil {
+                setupPlayerIfNeeded()
+            } else if let urlString = detail.streamURL, !urlString.isEmpty {
+                switchStream(to: urlString)
+            }
+        }
         .onChange(of: fillMode) { _, fill in
             layerHolder.layer?.videoGravity = fill ? .resizeAspectFill : .resizeAspect
         }
@@ -304,6 +354,89 @@ struct PlayerView: View {
 
     // MARK: - 播放控制
 
+    /// 中字/原版切换：不断掉播放器，只换当前 item，并尽量保持原播放位置。
+    /// 以前这里只在 player == nil 时建播放器，切中字版换了地址也不会生效。
+    /// 现在换地址也不再同步 replace+seek+play：新 item 没 ready 就 seek/play
+    /// 是黑屏 0:00 的直接原因，改成等 readyToPlay 再 seek+play（见 waitReadyThenStart）。
+    private func switchStream(to urlString: String) {
+        guard let url = URL(string: urlString), let player else { return }
+        if (player.currentItem?.asset as? AVURLAsset)?.url.absoluteString == urlString { return }
+        let wasPlaying = isPlaying
+        let pos = currentTime
+        readyTask?.cancel()
+        readyTask = nil
+        playFailed = false
+        playError = nil
+        isBuffering = true
+        didEnd = false
+        stallSince = nil
+        stallLastTime = -1
+        duration = parseDurationString(detail.duration)
+        let item = AVPlayerItem(asset: AVURLAsset(url: url))
+        player.replaceCurrentItem(with: item)
+        readyTask = Task {
+            await waitReadyThenStart(item: item, seekTo: pos > 0 ? pos : nil, shouldPlay: wasPlaying)
+        }
+        resetHideTimer()
+    }
+
+    /// 等指定 item 到 readyToPlay 再 seek+play；没就绪前什么都不做。
+    /// 失败（地址失效 / 加载超时）就显示具体错误，不再静默黑屏。
+    private func waitReadyThenStart(item: AVPlayerItem, seekTo: Double?, shouldPlay: Bool) async {
+        // 最多等 20 秒：HLS 首片慢也要等，超时再报失败。
+        var ready = false
+        for _ in 0..<200 {
+            if Task.isCancelled { return }
+            if item.status == .readyToPlay { ready = true; break }
+            if item.status == .failed { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        readyTask = nil
+        guard !Task.isCancelled else { return }
+        // 期间又被换过一次地址：这个 item 已经不是当前项，别动它。
+        guard let player, player.currentItem === item else { return }
+        guard ready else {
+            playFailed = true
+            playError = item.error?.localizedDescription ?? "加载超时，请重试"
+            isBuffering = false
+            if isPlaying { isPlaying = false }
+            return
+        }
+        isBuffering = false
+        if let seekTo {
+            // seek 完成后再 play：seek 还没生效就播，画面会停在 0:00。
+            // 用 completionHandler 版 seek（各版本都有），不依赖异步版 seek 的可用性。
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                player.seek(to: CMTime(seconds: seekTo, preferredTimescale: 600)) { _ in cont.resume() }
+            }
+            guard !Task.isCancelled, player.currentItem === item else { return }
+            currentTime = seekTo
+        }
+        if shouldPlay {
+            player.play()
+            isPlaying = true
+        }
+        resetHideTimer()
+    }
+
+    /// 播放失败重建播放器：从当前进度续播，而不是从头开始。
+    /// resetStall 只在用户手动重试时传 true；看门狗自动重建不重置，
+    /// 否则重建一次后计数清零、会无限重建下去。
+    private func rebuildPlayer(resetStall: Bool = true) {
+        resumePosition = currentTime
+        readyTask?.cancel()
+        readyTask = nil
+        if resetStall { stallRebuilt = false }
+        stallSince = nil
+        stallLastTime = -1
+        player?.pause()
+        player = nil
+        playFailed = false
+        playError = nil
+        isBuffering = false
+        setupPlayerIfNeeded()
+    }
+
     private func setupPlayerIfNeeded() {
         guard player == nil, hasStream,
               let urlString = detail.streamURL,
@@ -319,13 +452,19 @@ struct PlayerView: View {
         p.automaticallyWaitsToMinimizeStalling = true
         player = p
         duration = parseDurationString(detail.duration)
-        if startPosition > 0 {
-            p.seek(to: CMTime(seconds: startPosition, preferredTimescale: 600))
-            currentTime = startPosition
-        }
-        if autoplay {
-            p.play()
-            isPlaying = true
+        let start = resumePosition ?? startPosition
+        resumePosition = nil
+        playFailed = false
+        playError = nil
+        isBuffering = true
+        stallSince = nil
+        stallLastTime = -1
+        // 起播位置和 play 都等 item readyToPlay 之后再做：建好就 seek/play
+        // 是黑屏 0:00 的另一半原因。不断点续看时 currentTime 先显示断点位置。
+        if start > 0 { currentTime = start }
+        readyTask?.cancel()
+        readyTask = Task {
+            await waitReadyThenStart(item: item, seekTo: start > 0 ? start : nil, shouldPlay: autoplay)
         }
         resetHideTimer()
     }
@@ -422,7 +561,15 @@ struct PlayerView: View {
 
     private func updatePlaybackState() {
         guard let player, let item = player.currentItem else { return }
-        if !scrubbing {
+        // 播放器在等数据 = 卡顿缓冲；等新 item 就绪期间也算缓冲，不显示播放按钮误导。
+        isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate || readyTask != nil
+        if item.status == .failed {
+            playFailed = true
+            playError = item.error?.localizedDescription
+            if isPlaying { isPlaying = false }
+        }
+        // item 没 ready 之前 currentTime 一直是 0：别用 0 覆盖断点位置显示。
+        if !scrubbing, item.status == .readyToPlay {
             let t = player.currentTime().seconds
             if t.isFinite { currentTime = t }
         }
@@ -432,7 +579,9 @@ struct PlayerView: View {
             let end = range.start.seconds + range.duration.seconds
             if end.isFinite { buffered = end }
         }
-        let playing = player.rate > 0
+        // 真假播放用 timeControlStatus 判：rate>0 只表示“要求播”，
+        // item 还没就绪 / 卡住时 rate 也是 >0，用它会把黑屏误判成正在播。
+        let playing = player.timeControlStatus == .playing
         if playing != isPlaying { isPlaying = playing }
         if duration > 0, currentTime >= duration - 0.3, !didEnd, isPlaying {
             didEnd = true
@@ -446,6 +595,32 @@ struct PlayerView: View {
                 saveCurrentProgress()
             }
         }
+        // 卡死看门狗：item 已就绪、真在播（timeControlStatus == .playing），
+        // 但 currentTime 连续 5 秒不动，就是黑屏卡死。先自动重建一次；
+        // 重建后仍不动，才显示失败加具体错误，不无限重建。
+        if playing, item.status == .readyToPlay {
+            if currentTime == stallLastTime {
+                if stallSince == nil {
+                    stallSince = Date()
+                } else if Date().timeIntervalSince(stallSince!) >= 5 {
+                    stallSince = nil
+                    if !stallRebuilt {
+                        stallRebuilt = true
+                        rebuildPlayer(resetStall: false)
+                        return
+                    }
+                    playFailed = true
+                    playError = item.error?.localizedDescription ?? "播放卡住了，请重试"
+                    isPlaying = false
+                }
+            } else {
+                stallLastTime = currentTime
+                stallSince = nil
+            }
+        } else {
+            stallLastTime = currentTime
+            stallSince = nil
+        }
     }
 
     private func saveCurrentProgress() {
@@ -455,6 +630,8 @@ struct PlayerView: View {
 
     private func saveAndTeardown() {
         saveCurrentProgress()
+        readyTask?.cancel()
+        readyTask = nil
         hideTask?.cancel()
         hudTask?.cancel()
         UIApplication.shared.isIdleTimerDisabled = false

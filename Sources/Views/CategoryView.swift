@@ -12,6 +12,8 @@ struct CategoryView: View {
         CategoryTarget(title: "无码流出", path: "/en/uncensored-leak"),
         CategoryTarget(title: "无码 FC2", path: "/en/fc2"),
         CategoryTarget(title: "今日热门", path: "/en/today-hot"),
+        CategoryTarget(title: "中文字幕", path: "/en/chinese-subtitle"),
+        CategoryTarget(title: "英文字幕", path: "/en/english-subtitle"),
         CategoryTarget(title: "类型 · 美乳", path: "/en/genres/Beautiful%20Breasts"),
         CategoryTarget(title: "类型 · 巨乳", path: "/en/genres/Big%20Breasts"),
         CategoryTarget(title: "类型 · 中出", path: "/en/genres/Creampie"),
@@ -33,7 +35,7 @@ struct CategoryView: View {
                 CategoryListView(title: target.title, path: target.path)
             }
             .navigationDestination(for: VideoCard.self) { card in
-                VideoDetailView(card: card)
+                VideoDetailView(card: card, autoplay: true)
             }
         }
     }
@@ -49,14 +51,14 @@ struct CategoryListView: View {
     @State private var hasMore = true
     @State private var loading = false
     @State private var loadingMore = false
-    @State private var error: String?
+    @State private var error: Error?
 
     var body: some View {
         Group {
             if loading && items.isEmpty {
                 LoadingView()
             } else if let error, items.isEmpty {
-                ErrorView(message: error) { Task { await reload() } }
+                ErrorView(error: error) { Task { await reload() } }
             } else if items.isEmpty {
                 EmptyState(icon: "film", message: "这个分类下暂时没有视频")
             } else {
@@ -110,7 +112,7 @@ struct CategoryListView: View {
             error = nil
         } catch {
             if items.isEmpty {
-                self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.error = error
             }
         }
     }

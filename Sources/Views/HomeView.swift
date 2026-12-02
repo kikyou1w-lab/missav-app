@@ -2,7 +2,7 @@ import SwiftUI
 
 struct HomeView: View {
     @State private var home: HomeResponse?
-    @State private var error: String?
+    @State private var error: Error?
     @State private var loading = false
     @State private var heroIndex = 0
     @State private var moreItems: [VideoCard] = []
@@ -56,7 +56,7 @@ struct HomeView: View {
                     }
                     .refreshable { await load(force: true) }
                 } else if let error {
-                    ErrorView(message: error) { Task { await load(force: true) } }
+                    ErrorView(error: error) { Task { await load(force: true) } }
                 } else {
                     // 兜底：任何状态都没命中时也别留白屏，显示加载中
                     LoadingView()
@@ -64,7 +64,7 @@ struct HomeView: View {
             }
             .navigationTitle("MissAV")
             .navigationDestination(for: VideoCard.self) { card in
-                VideoDetailView(card: card)
+                VideoDetailView(card: card, autoplay: true)
             }
             .task { await load() }
         }
@@ -79,7 +79,7 @@ struct HomeView: View {
             let fresh = try await MissAVClient.shared.home()
             // 全空等于没拿到数据：不显示，走错误页让用户点重试
             guard !fresh.isEmpty else {
-                if home == nil { self.error = "没有拿到数据，请点重试" }
+                if home == nil { self.error = MissAVError.empty }
                 return
             }
             home = fresh
@@ -90,7 +90,7 @@ struct HomeView: View {
         } catch {
             // 有内容在显示时静默失败，不弹错误页；无内容才显示错误。
             if home == nil {
-                self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.error = error
             }
         }
     }
@@ -171,6 +171,7 @@ struct HeroCard: View {
                     .lineLimit(2)
                 HStack(spacing: 6) {
                     if card.uncensored { UncensoredBadge() }
+                    if card.hasChineseSubtitle { ChineseSubtitleBadge() }
                     if !card.duration.isEmpty { DurationBadge(text: card.duration) }
                     Text(card.code)
                         .font(.caption)
