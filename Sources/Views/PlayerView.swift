@@ -332,8 +332,8 @@ struct PlayerView: View {
 
     private func setupPiP() {
         guard AVPictureInPictureController.isPictureInPictureSupported(),
-              let layer = layerHolder.layer else { return }
-        let pip = AVPictureInPictureController(playerLayer: layer)
+              let layer = layerHolder.layer,
+              let pip = AVPictureInPictureController(playerLayer: layer) else { return }
         pipDelegate.onStart = { MainActor.assumeIsolated { self.isPipActive = true } }
         pipDelegate.onStop = { MainActor.assumeIsolated { self.isPipActive = false } }
         pip.delegate = pipDelegate
@@ -522,7 +522,7 @@ final class PiPDelegate: NSObject, AVPictureInPictureControllerDelegate {
 
 // MARK: - 系统音量桥：MPVolumeView 的 slider 懒创建，找到后留给手势调音量用
 
-final class VolumeBridge {
+final class VolumeBridge: @unchecked Sendable {
     static let shared = VolumeBridge()
     weak var slider: UISlider?
     private init() {}
