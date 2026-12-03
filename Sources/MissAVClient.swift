@@ -127,6 +127,12 @@ enum MissAVText {
         return s
     }
 
+    /// 繁体转简体：用系统自带的繁简转换（CFStringTransform），
+    /// 不自己写对照表；转不了的字符原样保留，英文/数字不受影响。
+    static func simplifiedChinese(_ s: String) -> String {
+        s.applyingTransform(.traditionalToSimplified, reverse: false) ?? s
+    }
+
     /// 秒数转 H:MM:SS 或 M:SS
     static func formatSeconds(_ seconds: Int) -> String {
         guard seconds > 0 else { return "" }
@@ -430,6 +436,9 @@ enum MissAVParse {
             }
         }
         guard !title.isEmpty, !MissAVAdFilter.isPromo(title) else { return nil }
+        // HTML 页标题是繁体中文（分类走 /zh/ 页）：显示前用系统繁简转换
+        // 转简体；英文标题转了也没变化，不用分语言判断。
+        title = MissAVText.simplifiedChinese(title)
         // 真卡片块里一定有封面图（cover-t.jpg）或时长；导航 / 页脚的
         // 链接（/en/actresses、/en/10musume 这类）两者都没有，拦在这里，
         // 否则它们会被当成视频卡片混进列表。
@@ -939,7 +948,10 @@ actor MissAVClient {
         } catch {
             // 回退：下面 HTML 路径失败时抛它自己的错
         }
-        let html = try await fetchHTMLWithFallback(path: "/\(language)")
+        // 回退路径也走 /zh/ 页：卡片标题在中文页里就是繁体中文，
+        // parseList/parseHome 提取后转简体；分区名仍按 canonical 映射成
+        // 原来的英文节名，界面节名不动。
+        let html = try await fetchHTMLWithFallback(path: "/zh")
         // 纵深防御：挑战页 HTML 绝不能进解析，否则又报“数据为空”
         if Self.isChallengeHTML(html) { throw MissAVError.challenge }
         let parsed = MissAVParse.parseHome(html: html)
@@ -981,6 +993,14 @@ actor MissAVClient {
 
     func list(path: String, page: Int = 1) async throws -> ListResponse {
         var p = path.hasPrefix("/") ? path : "/" + path
+        // 分类列表走 /zh/ 页：卡片标题在中文页里就是繁体中文，
+        // parseCard 提取后转简体再显示；/en/ 前缀的 path（分类、类型、
+        // 女优、首页“更多更新”）都按这个规则换，调用方不用改。
+        if p.hasPrefix("/en/") {
+            p = "/zh/" + p.dropFirst("/en/".count)
+        } else if p == "/en" {
+            p = "/zh"
+        }
         if page > 1 {
             p += p.contains("?") ? "&page=\(page)" : "?page=\(page)"
         }
@@ -1010,9 +1030,21 @@ actor MissAVClient {
         // 回 200 壳子、给原版流（不存在的编号才回 404）。探测失败一律当没有，
         // 原版照常播，不卡详情加载。
         let isChineseVersion = normalized.hasSuffix("-chinese-subtitle")
-        let html = try await fetchHTMLWithFallback(path: "/\(language)/\(normalized)")
+        // 英文详情与中文标题并行抓：/zh/ 详情页 og:title 是繁体中文，
+        // 只取标题；中文页抓不到（403/超时/没标题）就留英文标题，
+        // 不挡详情渲染、不报错。两路并行，总耗时约等于最慢的一路。
+        async let enHTML = fetchHTMLWithFallback(path: "/\(language)/\(normalized)")
+        async let zhHTML = try? fetchHTML(path: "/zh/\(normalized)")
+        let html = try await enHTML
         if Self.isChallengeHTML(html) { throw MissAVError.challenge }
         var parsed = MissAVParse.parseDetail(html: html, code: normalized)
+        if let zh = await zhHTML, !Self.isChallengeHTML(zh) {
+            let zhTitle = MissAVParse.metaContent(zh, property: "og:title").nonEmpty
+                ?? MissAVParse.metaName(zh, name: "twitter:title").nonEmpty
+            if let zhTitle, !MissAVAdFilter.isPromo(zhTitle) {
+                parsed.title = MissAVText.simplifiedChinese(zhTitle)
+            }
+        }
         guard !parsed.title.isEmpty || !parsed.actress.isEmpty || !parsed.genres.isEmpty || parsed.streamFound
         else { throw MissAVError.empty }
         parsed.isChineseSubtitleVersion = isChineseVersion
@@ -1097,8 +1129,9 @@ actor MissAVClient {
     //   3. 首页先调 RecommendItemSegmentsToUser 拿 3 个分区（scenario
     //      mobile-home-segments），再按分区调 RecommendItemsToUser
     //      （mobile-home-recommended / mobile-home-segment-items）。
-    // 实测：segments 200（3 个分区）、items 200（12 条，含 title_en /
-    // duration / dm / has_chinese_subtitle / is_uncensored_leak），
+    // 实测：segments 200（3 个分区）、items 200（12 条，含 title_cn /
+    // title_zh / title_en / duration / dm / has_chinese_subtitle /
+    // is_uncensored_leak），
     // 封面按 https://d-surrit.mrstcdn.store/{编号}/cover-t.jpg 拼，
     // 详情链接按 dm ? /dm{dm}/en/{编号} : /en/{编号} 拼。
     // token 是站方前端公开带的（app.*.js 里明文），不是密钥。
@@ -1160,7 +1193,7 @@ actor MissAVClient {
             "scenario": scenario,
             "returnProperties": true,
             "includedProperties": [
-                "title_en", "duration", "has_chinese_subtitle",
+                "title_cn", "title_zh", "title_en", "duration", "has_chinese_subtitle",
                 "has_english_subtitle", "is_uncensored_leak", "dm",
             ],
             "cascadeCreate": true,
@@ -1186,7 +1219,12 @@ actor MissAVClient {
         let (id, leak) = MissAVParse.baseCode(normalized)
         guard !id.isEmpty else { return nil }
         let values = item["values"] as? [String: Any]
-        let titleText = (values?["title_en"] as? String).flatMap { MissAVText.clean($0).nonEmpty }
+        // 中文标题优先：title_cn 是站方给的简体中文，title_zh 是繁体；
+        // 两个都过一遍系统繁简转换再显示（title_cn 里也还残留个别繁体字，
+        // 如“穿著”，简体字本身转了也不变）；都没有才留英文标题，不编假标题。
+        let titleText = (values?["title_cn"] as? String).flatMap { MissAVText.clean($0).nonEmpty }.map { MissAVText.simplifiedChinese($0) }
+            ?? (values?["title_zh"] as? String).flatMap { MissAVText.clean($0).nonEmpty }.map { MissAVText.simplifiedChinese($0) }
+            ?? (values?["title_en"] as? String).flatMap { MissAVText.clean($0).nonEmpty }
             ?? (values?["title"] as? String).flatMap { MissAVText.clean($0).nonEmpty }
             ?? ""
         guard !titleText.isEmpty, !MissAVAdFilter.isPromo(titleText) else { return nil }
@@ -1295,6 +1333,13 @@ actor MissAVClient {
                 "count": count,
                 "cascadeCreate": true,
                 "returnProperties": true,
+                // 搜索默认会回全部字段，这里显式点名中文标题字段，
+                // 和首页走同一套 cardFromRecomm 标题优先级。
+                "includedProperties": [
+                    "title_cn", "title_zh", "title_en", "duration",
+                    "has_chinese_subtitle", "has_english_subtitle",
+                    "is_uncensored_leak", "dm",
+                ],
             ],
             timeout: 20
         )
