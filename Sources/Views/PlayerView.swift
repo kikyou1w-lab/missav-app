@@ -175,12 +175,12 @@ struct PlayerView: View {
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture(count: 1) { toggleControls() }
-                .onTapGesture(count: 2) { seek(by: -10) }
+                .onTapGesture(count: 2) { seek(by: -15) }
                 .gesture(verticalDragGesture(isLeft: true))
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture(count: 1) { toggleControls() }
-                .onTapGesture(count: 2) { seek(by: 10) }
+                .onTapGesture(count: 2) { seek(by: 15) }
                 .gesture(verticalDragGesture(isLeft: false))
         }
     }
@@ -275,11 +275,11 @@ struct PlayerView: View {
                         Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                             .foregroundColor(.white)
                     }
-                    Button { seek(by: -10) } label: {
-                        Image(systemName: "gobackward.10").foregroundColor(.white)
+                    Button { seek(by: -15) } label: {
+                        Image(systemName: "gobackward.15").foregroundColor(.white)
                     }
-                    Button { seek(by: 10) } label: {
-                        Image(systemName: "goforward.10").foregroundColor(.white)
+                    Button { seek(by: 15) } label: {
+                        Image(systemName: "goforward.15").foregroundColor(.white)
                     }
                     Text("\(formatClockTime(displayTime)) / \(formatClockTime(duration))")
                         .font(.caption2)
@@ -861,12 +861,12 @@ struct FullscreenPlayerView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(count: 1) { toggleControls() }
-                    .onTapGesture(count: 2) { seek(by: -10) }
+                    .onTapGesture(count: 2) { seek(by: -15) }
                     .gesture(verticalDragGesture(isLeft: true))
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(count: 1) { toggleControls() }
-                    .onTapGesture(count: 2) { seek(by: 10) }
+                    .onTapGesture(count: 2) { seek(by: 15) }
                     .gesture(verticalDragGesture(isLeft: false))
             }
             if controlsVisible {
@@ -896,25 +896,35 @@ struct FullscreenPlayerView: View {
                         // 大快进/后退按钮：放在进度条上方、画面下方那片空黑区里
                         // （竖屏全屏时 16:9 画面上下留黑边，这里正好是用户圈出的位置），
                         // 只在 controlsVisible 时显示，和底部栏一起显隐。
-                        // 2026-12-02 用户反馈按钮可以再往上一点：底部间距由 12 改 36，
-                        // 整排按钮上移 24 点，仍在黑区内，不压画面、不碰进度条。
-                        HStack(spacing: 80) {
-                            Button { seek(by: -10) } label: {
-                                Image(systemName: "gobackward.10")
+                        // 2026-12-03 用户反馈那排看着没居中：HStack 改成占满宽度
+                        // 再居中（frame maxWidth .infinity），不是只靠内容宽度；
+                        // 底部间距由 36 改 60，整排再上移 24 点，仍在黑区中间，
+                        // 不压画面、不碰进度条。中间加暂停/播放键，和两边一样大。
+                        HStack(spacing: 60) {
+                            Button { seek(by: -15) } label: {
+                                Image(systemName: "gobackward.15")
                                     .font(.system(size: 48))
                                     .foregroundColor(.white)
                                     .frame(width: 64, height: 64)
                                     .contentShape(Rectangle())
                             }
-                            Button { seek(by: 10) } label: {
-                                Image(systemName: "goforward.10")
+                            Button(action: togglePlay) {
+                                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 48))
+                                    .foregroundColor(.white)
+                                    .frame(width: 64, height: 64)
+                                    .contentShape(Rectangle())
+                            }
+                            Button { seek(by: 15) } label: {
+                                Image(systemName: "goforward.15")
                                     .font(.system(size: 48))
                                     .foregroundColor(.white)
                                     .frame(width: 64, height: 64)
                                     .contentShape(Rectangle())
                             }
                         }
-                        .padding(.bottom, 36)
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 60)
                         SeekBar(
                             current: currentTime,
                             buffered: buffered,
