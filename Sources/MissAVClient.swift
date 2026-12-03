@@ -130,7 +130,9 @@ enum MissAVText {
     /// 繁体转简体：用系统自带的繁简转换（CFStringTransform），
     /// 不自己写对照表；转不了的字符原样保留，英文/数字不受影响。
     static func simplifiedChinese(_ s: String) -> String {
-        s.applyingTransform(.traditionalToSimplified, reverse: false) ?? s
+        // 注意：StringTransform 没有 traditionalToSimplified 这个成员（构建 #24
+        // 在这行报过错），用 ICU 转换名 "Traditional-Simplified" 才编得过。
+        s.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? s
     }
 
     /// 秒数转 H:MM:SS 或 M:SS
