@@ -8,6 +8,7 @@ struct MissavApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(store)
+                .modifier(PrivacyShield())
         }
     }
 }

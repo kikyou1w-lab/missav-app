@@ -12,20 +12,37 @@ struct HistoryEntry: Identifiable, Codable, Hashable {
     var id: String { code }
 }
 
+struct FavoriteFolder: Identifiable, Codable, Hashable {
+    var id: String
+    var name: String
+}
+
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published private(set) var favorites: [VideoCard] = []
     @Published private(set) var history: [HistoryEntry] = []
     @Published private(set) var progress: [String: Double] = [:] // code -> 秒
+    @Published private(set) var folders: [FavoriteFolder] = []
+    @Published private(set) var folderMap: [String: String] = [:] // code -> folderId
+    @Published private(set) var follows: [String] = [] // 关注的演员名
+    @Published private(set) var searchHistory: [String] = []
 
     private let favoritesKey = "missav.favorites.v1"
     private let historyKey = "missav.history.v1"
     private let progressKey = "missav.progress.v1"
+    private let foldersKey = "missav.folders.v1"
+    private let folderMapKey = "missav.folderMap.v1"
+    private let followsKey = "missav.follows.v1"
+    private let searchHistoryKey = "missav.searchHistory.v1"
 
     init() {
         favorites = load(key: favoritesKey) ?? []
         history = load(key: historyKey) ?? []
         progress = load(key: progressKey) ?? [:]
+        folders = load(key: foldersKey) ?? []
+        folderMap = load(key: folderMapKey) ?? [:]
+        follows = load(key: followsKey) ?? []
+        searchHistory = load(key: searchHistoryKey) ?? []
     }
 
     private func load<T: Decodable>(key: String) -> T? {
@@ -56,7 +73,121 @@ final class LibraryStore: ObservableObject {
 
     func removeFavorite(code: String) {
         favorites.removeAll { $0.code == code }
+        folderMap.removeValue(forKey: code)
         save(favorites, key: favoritesKey)
+        save(folderMap, key: folderMapKey)
+    }
+
+    // MARK: - 收藏夹
+
+    @discardableResult
+    func createFolder(name: String) -> FavoriteFolder? {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !folders.contains(where: { $0.name == trimmed }) else { return nil }
+        let folder = FavoriteFolder(id: UUID().uuidString, name: trimmed)
+        folders.append(folder)
+        save(folders, key: foldersKey)
+        return folder
+    }
+
+    func renameFolder(id: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let i = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[i].name = trimmed
+        save(folders, key: foldersKey)
+    }
+
+    /// 删收藏夹只删夹，里面的收藏回到默认（不丢）。
+    func deleteFolder(id: String) {
+        folders.removeAll { $0.id == id }
+        folderMap = folderMap.filter { $0.value != id }
+        save(folders, key: foldersKey)
+        save(folderMap, key: folderMapKey)
+    }
+
+    func moveFavorite(code: String, toFolder folderId: String?) {
+        if let folderId {
+            folderMap[code] = folderId
+        } else {
+            folderMap.removeValue(forKey: code)
+        }
+        save(folderMap, key: folderMapKey)
+    }
+
+    func addFavorite(_ card: VideoCard, toFolder folderId: String?) {
+        if !isFavorite(code: card.code) {
+            favorites.insert(card, at: 0)
+            save(favorites, key: favoritesKey)
+        }
+        moveFavorite(code: card.code, toFolder: folderId)
+    }
+
+    func favorites(inFolder folderId: String?) -> [VideoCard] {
+        guard let folderId else { return favorites }
+        return favorites.filter { folderMap[$0.code] == folderId }
+    }
+
+    // MARK: - 关注演员
+
+    func isFollowing(_ name: String) -> Bool { follows.contains(name) }
+
+    func toggleFollow(_ name: String) {
+        if let i = follows.firstIndex(of: name) {
+            follows.remove(at: i)
+        } else {
+            follows.insert(name, at: 0)
+        }
+        save(follows, key: followsKey)
+    }
+
+    // MARK: - 搜索历史
+
+    func recordSearch(_ keyword: String) {
+        let kw = keyword.trimmingCharacters(in: .whitespaces)
+        guard !kw.isEmpty else { return }
+        searchHistory.removeAll { $0 == kw }
+        searchHistory.insert(kw, at: 0)
+        if searchHistory.count > 30 { searchHistory = Array(searchHistory.prefix(30)) }
+        save(searchHistory, key: searchHistoryKey)
+    }
+
+    func clearSearchHistory() {
+        searchHistory = []
+        save(searchHistory, key: searchHistoryKey)
+    }
+
+    // MARK: - 备份导入（合并，不覆盖已有）
+
+    func importBackup(_ data: BackupData) {
+        for card in data.favorites where !isFavorite(code: card.code) {
+            favorites.append(card)
+        }
+        for folder in data.folders where !folders.contains(where: { $0.id == folder.id || $0.name == folder.name }) {
+            folders.append(folder)
+        }
+        for (code, folderId) in data.folderMap where folderMap[code] == nil {
+            folderMap[code] = folderId
+        }
+        for name in data.follows where !follows.contains(name) {
+            follows.append(name)
+        }
+        for entry in data.history where !history.contains(where: { $0.code == entry.code }) {
+            history.append(entry)
+        }
+        history.sort { $0.date > $1.date }
+        for (code, pos) in data.progress where progress[code] == nil {
+            progress[code] = pos
+        }
+        for kw in data.searchHistory where !searchHistory.contains(kw) {
+            searchHistory.append(kw)
+        }
+        save(favorites, key: favoritesKey)
+        save(folders, key: foldersKey)
+        save(folderMap, key: folderMapKey)
+        save(follows, key: followsKey)
+        save(history, key: historyKey)
+        save(progress, key: progressKey)
+        save(searchHistory, key: searchHistoryKey)
     }
 
     // MARK: - 历史与进度
