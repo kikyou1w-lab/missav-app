@@ -58,7 +58,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    static var downloadsDir: URL {
+    nonisolated static var downloadsDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
