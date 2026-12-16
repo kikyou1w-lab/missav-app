@@ -1,7 +1,11 @@
 import SwiftUI
 
 struct SearchView: View {
+    @EnvironmentObject private var store: LibraryStore
     @State private var keyword = ""
+    @State private var onlyChinese = false
+    @State private var onlyUncensored = false
+    @State private var sortMode = 0 // 0 相关，1 时长长到短，2 编号
     @State private var results: [VideoCard] = []
     @State private var searched = false
     @State private var loading = false
@@ -22,6 +26,21 @@ struct SearchView: View {
                         .disabled(keyword.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 .padding()
+                if searched && !results.isEmpty {
+                    HStack(spacing: 12) {
+                        Toggle("中字", isOn: $onlyChinese).toggleStyle(.button)
+                        Toggle("无码", isOn: $onlyUncensored).toggleStyle(.button)
+                        Picker("排序", selection: $sortMode) {
+                            Text("相关").tag(0)
+                            Text("时长").tag(1)
+                            Text("编号").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .font(.caption)
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+                }
                 Group {
                     if loading {
                         LoadingView()
@@ -33,16 +52,33 @@ struct SearchView: View {
                         } else {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("共找到 \(results.count) 个相关视频")
+                                    Text("共找到 \(displayResults.count) 个相关视频")
                                         .font(.subheadline)
                                         .foregroundColor(.secondary)
                                         .padding(.horizontal)
-                                    VideoGrid(items: results)
+                                    VideoGrid(items: displayResults)
                                         .padding(.horizontal)
                                 }
                                 .padding(.vertical)
                             }
                         }
+                    } else if !store.searchHistory.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("搜索历史").font(.headline)
+                                Spacer()
+                                Button("清空") { store.clearSearchHistory() }
+                                    .font(.caption)
+                            }
+                            FlowChips(items: store.searchHistory) { kw in
+                                Button(kw) {
+                                    keyword = kw
+                                    search()
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding()
                     } else {
                         EmptyState(icon: "magnifyingglass", message: "搜你想看的视频")
                     }
@@ -55,9 +91,25 @@ struct SearchView: View {
         }
     }
 
+    private var displayResults: [VideoCard] {
+        var list = results
+        if onlyChinese { list = list.filter { $0.hasChineseSubtitle } }
+        if onlyUncensored { list = list.filter { $0.uncensored } }
+        switch sortMode {
+        case 1:
+            list.sort { parseDurationString($0.duration) > parseDurationString($1.duration) }
+        case 2:
+            list.sort { $0.code < $1.code }
+        default:
+            break
+        }
+        return list
+    }
+
     private func search() {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
+        store.recordSearch(kw)
         loading = true
         searched = true
         searchTask?.cancel()

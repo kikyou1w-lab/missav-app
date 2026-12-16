@@ -2,6 +2,7 @@ import SwiftUI
 import AVKit
 import AVFoundation
 import MediaPlayer
+import Photos
 
 // MARK: - 播放器：HLS m3u8 走 AVURLAsset；无播放地址时不建播放器，只显示未拿到状态。
 //
@@ -64,6 +65,12 @@ struct PlayerView: View {
     @State private var stallSince: Date?
     @State private var stallLastTime: Double = -1
     @State private var stallRebuilt = false
+    @AppStorage("missav.player.loop") private var loopPlay = false
+    @AppStorage("missav.player.showStartup") private var showStartup = false
+    @State private var controlsLocked = false
+    @State private var setupDate: Date?
+    @State private var startupSeconds: Double?
+    @State private var horizontalSeekStart: Double?
 
     var hasStream: Bool {
         guard let url = detail.streamURL, !url.isEmpty else { return false }
@@ -72,6 +79,14 @@ struct PlayerView: View {
 
     var displayTime: Double { scrubbing ? scrubValue : currentTime }
 
+    var bufferingText: String {
+        if let log = player?.currentItem?.accessLog(),
+           let event = log.events.last, event.observedBitrate > 0 {
+            return "缓冲中… \(String(format: "%.1f", event.observedBitrate / 1_000_000)) Mbps"
+        }
+        return "缓冲中…"
+    }
+
     var body: some View {
         ZStack {
             Color.black
@@ -79,7 +94,43 @@ struct PlayerView: View {
                 if let player {
                     PlayerLayerView(player: player, holder: layerHolder)
                     videoGestureArea
-                    if controlsVisible {
+                    SubtitleOverlay(code: detail.code, currentTime: currentTime)
+                    if showStartup, let startupSeconds, controlsVisible {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                Text("起播 \(String(format: "%.1f", startupSeconds)) 秒")
+                                    .font(.caption2)
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.5))
+                                    .clipShape(Capsule())
+                            }
+                            Spacer()
+                        }
+                        .padding(8)
+                        .allowsHitTesting(false)
+                    }
+                    if controlsLocked {
+                        VStack {
+                            HStack {
+                                Button {
+                                    controlsLocked = false
+                                    controlsVisible = true
+                                    resetHideTimer()
+                                } label: {
+                                    Image(systemName: "lock.fill")
+                                        .foregroundColor(.white)
+                                        .padding(10)
+                                        .glassCard(cornerRadius: 20)
+                                }
+                                Spacer()
+                            }
+                            Spacer()
+                        }
+                        .padding(8)
+                    } else if controlsVisible {
                         topBar
                         bottomControls
                     }
@@ -93,7 +144,7 @@ struct PlayerView: View {
                         VStack(spacing: 8) {
                             ProgressView()
                                 .tint(.white)
-                            Text("缓冲中…")
+                            Text(bufferingText)
                                 .font(.caption)
                                 .foregroundColor(.white)
                         }
@@ -158,6 +209,7 @@ struct PlayerView: View {
                 FullscreenPlayerView(
                     player: player,
                     title: detail.title,
+                    code: detail.code,
                     duration: $duration,
                     onClose: { isFullscreen = false },
                     // 全屏里点暂停也是用户手动接管：原版 item 还没 ready 时
@@ -174,21 +226,58 @@ struct PlayerView: View {
         HStack(spacing: 0) {
             Color.clear
                 .contentShape(Rectangle())
-                .onTapGesture(count: 1) { toggleControls() }
-                .onTapGesture(count: 2) { seek(by: -15) }
+                .onTapGesture(count: 1) { if !controlsLocked { toggleControls() } }
+                .onTapGesture(count: 2) { if !controlsLocked { seek(by: -15) } }
+                .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
+                    if !controlsLocked { longPressSpeed(pressing) }
+                }) {}
                 .gesture(verticalDragGesture(isLeft: true))
             Color.clear
                 .contentShape(Rectangle())
-                .onTapGesture(count: 1) { toggleControls() }
-                .onTapGesture(count: 2) { seek(by: 15) }
+                .onTapGesture(count: 1) { if !controlsLocked { toggleControls() } }
+                .onTapGesture(count: 2) { if !controlsLocked { seek(by: 15) } }
+                .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
+                    if !controlsLocked { longPressSpeed(pressing) }
+                }) {}
                 .gesture(verticalDragGesture(isLeft: false))
+        }
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onEnded { scale in
+                    if scale > 1.2 { fillMode = true }
+                    if scale < 0.8 { fillMode = false }
+                }
+        )
+    }
+
+    /// 长按临时 2 倍速，松手恢复原倍速
+    private func longPressSpeed(_ pressing: Bool) {
+        guard let player, isPlaying else { return }
+        if pressing {
+            player.rate = 2
+            hud = PlayerHUD(icon: "forward.fill", text: "2 倍速")
+            showHUDTemporarily()
+        } else {
+            player.rate = rate
         }
     }
 
     private func verticalDragGesture(isLeft: Bool) -> some Gesture {
         DragGesture(minimumDistance: 10)
             .onChanged { value in
-                guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                guard !controlsLocked else { return }
+                // 横滑调进度：预览目标时间，松手才跳
+                if abs(value.translation.width) > abs(value.translation.height) {
+                    if horizontalSeekStart == nil { horizontalSeekStart = currentTime }
+                    let target = min(max((horizontalSeekStart ?? currentTime) + value.translation.width / 5, 0),
+                                     duration > 0 ? duration : .infinity)
+                    hud = PlayerHUD(
+                        icon: value.translation.width >= 0 ? "goforward" : "gobackward",
+                        text: "\(formatClockTime(target)) / \(formatClockTime(duration))"
+                    )
+                    showHUDTemporarily()
+                    return
+                }
                 if !dragInProgress {
                     dragInProgress = true
                     dragStartBrightness = UIScreen.main.brightness
@@ -206,7 +295,15 @@ struct PlayerView: View {
                 }
                 showHUDTemporarily()
             }
-            .onEnded { _ in dragInProgress = false }
+            .onEnded { value in
+                dragInProgress = false
+                if let start = horizontalSeekStart {
+                    horizontalSeekStart = nil
+                    if abs(value.translation.width) > abs(value.translation.height) {
+                        seek(to: start + value.translation.width / 5)
+                    }
+                }
+            }
     }
 
     private func setSystemVolume(_ value: Float) {
@@ -234,6 +331,17 @@ struct PlayerView: View {
                     .foregroundColor(.white)
                     .lineLimit(1)
                 Spacer()
+                Menu {
+                    Button(loopPlay ? "循环播放：开" : "循环播放：关") { loopPlay.toggle() }
+                    Button("截图存相册") { captureFrame() }
+                    Button("锁定控件") {
+                        controlsLocked = true
+                        controlsVisible = false
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .foregroundColor(.white)
+                }
                 Button { isFullscreen = true } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .foregroundColor(.white)
@@ -415,6 +523,9 @@ struct PlayerView: View {
             return
         }
         isBuffering = false
+        if startupSeconds == nil, let setupDate {
+            startupSeconds = Date().timeIntervalSince(setupDate)
+        }
         if let seekTo {
             // seek 完成后再 play：seek 还没生效就播，画面会停在 0:00。
             // 用 completionHandler 版 seek（各版本都有），不依赖异步版 seek 的可用性。
@@ -468,6 +579,8 @@ struct PlayerView: View {
         } catch {
             // 音频会话失败不影响建播放器，继续
         }
+        setupDate = Date()
+        startupSeconds = nil
         let item = AVPlayerItem(asset: AVURLAsset(url: url))
         let p = AVPlayer(playerItem: item)
         p.automaticallyWaitsToMinimizeStalling = true
@@ -617,9 +730,15 @@ struct PlayerView: View {
         let playing = player.timeControlStatus == .playing
         if playing != isPlaying { isPlaying = playing }
         if duration > 0, currentTime >= duration - 0.3, !didEnd, isPlaying {
-            didEnd = true
-            player.pause()
-            isPlaying = false
+            if loopPlay {
+                player.seek(to: .zero)
+                currentTime = 0
+                player.play()
+            } else {
+                didEnd = true
+                player.pause()
+                isPlaying = false
+            }
         }
         if isPlaying, currentTime > 0 {
             let now = Date()
@@ -653,6 +772,28 @@ struct PlayerView: View {
         } else {
             stallLastTime = currentTime
             stallSince = nil
+        }
+    }
+
+    /// 截当前帧存相册
+    private func captureFrame() {
+        guard let player, let item = player.currentItem else { return }
+        let generator = AVAssetImageGenerator(asset: item.asset)
+        generator.appliesPreferredTrackTransform = true
+        let time = player.currentTime()
+        generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, image, _, _, _ in
+            guard let image else { return }
+            let uiImage = UIImage(cgImage: image)
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard status == .authorized || status == .limited else { return }
+                PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAsset(from: uiImage)
+                }
+            }
+            Task { @MainActor in
+                hud = PlayerHUD(icon: "camera.fill", text: "截图已保存到相册")
+                showHUDTemporarily()
+            }
         }
     }
 
@@ -826,6 +967,7 @@ struct SeekBar: View {
 struct FullscreenPlayerView: View {
     var player: AVPlayer
     var title: String
+    var code: String = ""
     // 绑定而不是创建时传值：1–2 秒内进全屏时时长还是 0，传值版全屏里
     // 永远显示 0:00、进度条也拖不动；绑定后 updateState 会补上真实时长。
     @Binding var duration: Double
@@ -850,26 +992,65 @@ struct FullscreenPlayerView: View {
     @State private var dragInProgress = false
     @State private var dragStartBrightness: CGFloat = 0
     @State private var dragStartVolume: Float = 0
+    @State private var controlsLocked = false
+    @State private var layerHolder = PlayerLayerHolder()
+    @State private var fillMode = false
+    @State private var horizontalSeekStart: Double?
 
     var displayTime: Double { scrubbing ? scrubValue : currentTime }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            PlayerLayerView(player: player)
+            PlayerLayerView(player: player, holder: layerHolder)
             HStack(spacing: 0) {
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture(count: 1) { toggleControls() }
-                    .onTapGesture(count: 2) { seek(by: -15) }
+                    .onTapGesture(count: 1) { if !controlsLocked { toggleControls() } }
+                    .onTapGesture(count: 2) { if !controlsLocked { seek(by: -15) } }
+                    .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
+                        if !controlsLocked { longPressSpeed(pressing) }
+                    }) {}
                     .gesture(verticalDragGesture(isLeft: true))
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture(count: 1) { toggleControls() }
-                    .onTapGesture(count: 2) { seek(by: 15) }
+                    .onTapGesture(count: 1) { if !controlsLocked { toggleControls() } }
+                    .onTapGesture(count: 2) { if !controlsLocked { seek(by: 15) } }
+                    .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
+                        if !controlsLocked { longPressSpeed(pressing) }
+                    }) {}
                     .gesture(verticalDragGesture(isLeft: false))
             }
-            if controlsVisible {
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onEnded { scale in
+                        if scale > 1.2 { fillMode = true }
+                        if scale < 0.8 { fillMode = false }
+                        layerHolder.layer?.videoGravity = fillMode ? .resizeAspectFill : .resizeAspect
+                    }
+            )
+            if !code.isEmpty {
+                SubtitleOverlay(code: code, currentTime: currentTime)
+            }
+            if controlsLocked {
+                VStack {
+                    HStack {
+                        Button {
+                            controlsLocked = false
+                            controlsVisible = true
+                            resetHideTimer()
+                        } label: {
+                            Image(systemName: "lock.fill")
+                                .foregroundColor(.white)
+                                .padding(10)
+                                .glassCard(cornerRadius: 20)
+                        }
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .padding(8)
+            } else if controlsVisible {
                 VStack {
                     HStack {
                         Button(action: onClose) {
@@ -882,6 +1063,14 @@ struct FullscreenPlayerView: View {
                             .foregroundColor(.white)
                             .lineLimit(1)
                         Spacer()
+                        Button {
+                            controlsLocked = true
+                            controlsVisible = false
+                        } label: {
+                            Image(systemName: "lock.open.fill")
+                                .foregroundColor(.white)
+                                .padding(8)
+                        }
                     }
                     .padding(.horizontal, 8)
                     .padding(.top, 8)
@@ -1099,10 +1288,42 @@ struct FullscreenPlayerView: View {
         }
     }
 
+    private func longPressSpeed(_ pressing: Bool) {
+        guard isPlaying else { return }
+        if pressing {
+            player.rate = 2
+            hud = PlayerHUD(icon: "forward.fill", text: "2 倍速")
+            showHUDTemporarily()
+        } else {
+            player.rate = rate
+        }
+    }
+
+    private func showHUDTemporarily() {
+        hudTask?.cancel()
+        hudTask = Task {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            hud = nil
+        }
+    }
+
     private func verticalDragGesture(isLeft: Bool) -> some Gesture {
         DragGesture(minimumDistance: 10)
             .onChanged { value in
-                guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                guard !controlsLocked else { return }
+                // 横滑调进度：预览目标时间，松手才跳
+                if abs(value.translation.width) > abs(value.translation.height) {
+                    if horizontalSeekStart == nil { horizontalSeekStart = currentTime }
+                    let target = min(max((horizontalSeekStart ?? currentTime) + value.translation.width / 5, 0),
+                                     duration > 0 ? duration : .infinity)
+                    hud = PlayerHUD(
+                        icon: value.translation.width >= 0 ? "goforward" : "gobackward",
+                        text: "\(formatClockTime(target)) / \(formatClockTime(duration))"
+                    )
+                    showHUDTemporarily()
+                    return
+                }
                 if !dragInProgress {
                     dragInProgress = true
                     dragStartBrightness = UIScreen.main.brightness
@@ -1128,7 +1349,15 @@ struct FullscreenPlayerView: View {
                     hud = nil
                 }
             }
-            .onEnded { _ in dragInProgress = false }
+            .onEnded { value in
+                dragInProgress = false
+                if let start = horizontalSeekStart {
+                    horizontalSeekStart = nil
+                    if abs(value.translation.width) > abs(value.translation.height) {
+                        seek(to: start + value.translation.width / 5)
+                    }
+                }
+            }
     }
 }
 

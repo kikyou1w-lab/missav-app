@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ActressTarget: Hashable {
     var name: String
@@ -21,6 +22,10 @@ struct VideoDetailView: View {
     /// 中字后台探测的代次：load() 每跑一次就 +1，旧的后台任务回来时
     /// 代次对不上就丢弃，避免强制刷新后旧结果盖掉新一轮的状态。
     @State private var chineseProbeGeneration = 0
+    @ObservedObject private var downloads = DownloadManager.shared
+    @State private var showSubtitleImporter = false
+    @State private var actionMessage: String?
+    @AppStorage("missav.externalPlayer.template") private var externalTemplate = ""
 
     init(card: VideoCard, autoplay: Bool = false) {
         self.card = card
@@ -100,8 +105,20 @@ struct VideoDetailView: View {
                                     }
                                     .buttonStyle(.borderedProminent)
                                 }
-                                Button {
-                                    store.toggleFavorite(detail.card)
+                                Menu {
+                                    Button(store.isFavorite(code: detail.code) ? "取消收藏" : "收藏到默认") {
+                                        store.toggleFavorite(detail.card)
+                                    }
+                                    ForEach(store.folders) { folder in
+                                        Button("收藏到「\(folder.name)」") {
+                                            store.addFavorite(detail.card, toFolder: folder.id)
+                                        }
+                                    }
+                                    if store.isFavorite(code: detail.code) {
+                                        Button("移到默认") {
+                                            store.moveFavorite(code: detail.code, toFolder: nil)
+                                        }
+                                    }
                                 } label: {
                                     Label(
                                         store.isFavorite(code: detail.code) ? "已收藏" : "收藏",
@@ -112,11 +129,21 @@ struct VideoDetailView: View {
                                 .buttonStyle(.bordered)
                             }
 
+                            actionRow(for: detail)
+
                             if !detail.actress.isEmpty {
                                 infoRow(label: "演员") {
                                     FlowChips(items: detail.actress) { name in
-                                        NavigationLink(value: ActressTarget(name: name)) {
-                                            Text(name)
+                                        HStack(spacing: 6) {
+                                            NavigationLink(value: ActressTarget(name: name)) {
+                                                Text(name)
+                                            }
+                                            Button {
+                                                store.toggleFollow(name)
+                                            } label: {
+                                                Image(systemName: store.isFollowing(name) ? "person.fill.checkmark" : "person.badge.plus")
+                                                    .font(.caption)
+                                            }
                                         }
                                     }
                                 }
@@ -170,11 +197,130 @@ struct VideoDetailView: View {
     /// 断点续看和收藏不会因为切中字版而断成两条记录。
     private func playerDetail(for detail: VideoDetail) -> VideoDetail {
         var d = detail
+        // 下好了就离线播本地文件，不走网络
+        if downloads.isDownloaded(code: detail.code) {
+            d.streamURL = downloads.localURL(code: detail.code).absoluteString
+            d.streamFound = true
+            return d
+        }
         if subtitleOn, let ch = chineseDetail, let url = ch.streamURL, !url.isEmpty {
             d.streamURL = url
             d.streamFound = true
         }
         return d
+    }
+
+    /// 下载 / 外部播放器 / 复制链接 / 导入字幕
+    @ViewBuilder
+    private func actionRow(for detail: VideoDetail) -> some View {
+        HStack(spacing: 12) {
+            downloadButton(for: detail)
+            Menu {
+                Button("Infuse") { openExternal(scheme: "infuse://x-callback-url/play?url=", detail: detail) }
+                Button("VLC") { openExternal(scheme: "vlc-x-callback://x-callback-url/stream?url=", detail: detail) }
+                Button("SenPlayer") { openExternal(scheme: "senplayer://x-callback-url/play?url=", detail: detail) }
+                if !externalTemplate.isEmpty {
+                    Button("自定义播放器") { openExternal(template: externalTemplate, detail: detail) }
+                }
+            } label: {
+                Label("外部播放", systemImage: "arrow.up.forward.app")
+            }
+            .disabled(detail.streamURL == nil)
+            Button {
+                if let url = detail.streamURL {
+                    UIPasteboard.general.string = url
+                    actionMessage = "播放链接已复制"
+                }
+            } label: {
+                Label("复制链接", systemImage: "link")
+            }
+            .disabled(detail.streamURL == nil)
+            Menu {
+                Button("导入字幕文件") { showSubtitleImporter = true }
+                if SubtitleStore.hasSubtitle(code: detail.code) {
+                    Button("移除导入的字幕", role: .destructive) {
+                        SubtitleStore.remove(code: detail.code)
+                        actionMessage = "已移除导入的字幕"
+                    }
+                }
+            } label: {
+                Label("字幕", systemImage: "captions.bubble")
+            }
+        }
+        .font(.subheadline)
+        .fileImporter(
+            isPresented: $showSubtitleImporter,
+            allowedContentTypes: [.item]
+        ) { result in
+            if case .success(let url) = result {
+                let count = SubtitleStore.importFile(code: detail.code, from: url)
+                actionMessage = count > 0
+                    ? "字幕已导入，共 \(count) 条，重新进入播放生效"
+                    : "没能读出字幕，支持 .srt/.vtt/.ass"
+            }
+        }
+        .alert("提示", isPresented: Binding(
+            get: { actionMessage != nil },
+            set: { if !$0 { actionMessage = nil } }
+        )) {
+            Button("好") { actionMessage = nil }
+        } message: {
+            Text(actionMessage ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func downloadButton(for detail: VideoDetail) -> some View {
+        let item = downloads.item(code: detail.code)
+        if downloads.isDownloaded(code: detail.code) {
+            Label("已下载", systemImage: "checkmark.circle.fill")
+                .foregroundColor(.green)
+        } else if let item, item.state == "downloading" {
+            Button {
+                downloads.pause(code: detail.code)
+            } label: {
+                Label("下载中 \(Int(item.progress * 100))%", systemImage: "pause.circle")
+            }
+        } else if let item, item.state == "paused" || item.state == "failed" {
+            Button {
+                downloads.resume(code: detail.code)
+            } label: {
+                Label(item.state == "failed" ? "下载失败·重试" : "继续下载", systemImage: "arrow.down.circle")
+            }
+        } else {
+            Button {
+                if let url = detail.streamURL {
+                    downloads.start(card: detail.card, streamURL: url)
+                    actionMessage = "开始下载，在「我的 → 下载」看进度"
+                }
+            } label: {
+                Label("下载", systemImage: "arrow.down.circle")
+            }
+            .disabled(detail.streamURL == nil)
+        }
+    }
+
+    private func openExternal(scheme: String, detail: VideoDetail) {
+        guard let stream = detail.streamURL,
+              let encoded = stream.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let url = URL(string: scheme + encoded) else { return }
+        UIApplication.shared.open(url) { ok in
+            if !ok {
+                Task { @MainActor in actionMessage = "没装这个播放器，或者地址格式不对" }
+            }
+        }
+    }
+
+    private func openExternal(template: String, detail: VideoDetail) {
+        guard let stream = detail.streamURL,
+              let encoded = stream.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let url = URL(string: template.replacingOccurrences(of: "{url}", with: encoded))
+        else { return }
+        UIApplication.shared.open(url) { ok in
+            if !ok {
+                Task { @MainActor in actionMessage = "没装这个播放器，或者地址格式不对" }
+            }
+        }
     }
 
     /// 中文字幕行：站方没有字幕文件/字幕流，中文字幕只存在于内嵌字幕的
@@ -346,6 +492,7 @@ struct FlowChips<Item: Hashable, Content: View>: View {
 
 struct ActressVideosView: View {
     var name: String
+    @EnvironmentObject private var store: LibraryStore
 
     @State private var items: [VideoCard] = []
     @State private var loading = false
@@ -369,6 +516,13 @@ struct ActressVideosView: View {
         }
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button(store.isFollowing(name) ? "已关注" : "关注") {
+                    store.toggleFollow(name)
+                }
+            }
+        }
         .task { await load() }
     }
 
