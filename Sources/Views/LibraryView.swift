@@ -273,7 +273,7 @@ struct LibraryView: View {
         switch item.state {
         case "done": return "已下载，可离线播放"
         case "paused": return "已暂停 \(Int(item.progress * 100))%"
-        case "failed": return "下载失败，点重试"
+        case "failed": return "下载失败：\(item.failureReason ?? "点重试")"
         default: return "下载中 \(Int(item.progress * 100))%"
         }
     }

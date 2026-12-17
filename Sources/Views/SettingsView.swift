@@ -1,5 +1,6 @@
 import SwiftUI
 import CryptoKit
+import LocalAuthentication
 import UniformTypeIdentifiers
 
 // MARK: - 设置：隐私、字幕、外部播放器、缓存、备份/WebDAV
@@ -14,6 +15,7 @@ struct SettingsView: View {
 
     @AppStorage("missav.privacy.blur") private var privacyBlur = false
     @AppStorage("missav.privacy.passcodeHash") private var storedHash = ""
+    @AppStorage("missav.privacy.faceID") private var faceIDUnlock = false
     @AppStorage("missav.subtitle.offset") private var subOffset: Double = 0
     @AppStorage("missav.subtitle.fontSize") private var subFontSize: Double = 17
     @AppStorage("missav.subtitle.bottom") private var subBottom: Double = 56
@@ -51,8 +53,13 @@ struct SettingsView: View {
                             }
                         }
                     } else {
+                        Toggle("Face ID 解锁", isOn: $faceIDUnlock)
+                        Text("开启后打开 App 先用 Face ID，失败再输口令。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                         Button("关闭口令锁", role: .destructive) {
                             storedHash = ""
+                            faceIDUnlock = false
                             message = "口令锁已关闭"
                         }
                     }
@@ -73,7 +80,7 @@ struct SettingsView: View {
                         Text("不透明度")
                         Slider(value: $subOpacity, in: 0.3...1)
                     }
-                    Text("在详情页点「导入字幕」选 .srt/.vtt/.ass 文件，下次播同一片自动加载。")
+                    Text("在详情页点「导入字幕」选 .srt/.vtt/.ass 文件，正在播放也会即时生效。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -248,9 +255,11 @@ struct PrivacyShield: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("missav.privacy.blur") private var privacyBlur = false
     @AppStorage("missav.privacy.passcodeHash") private var storedHash = ""
+    @AppStorage("missav.privacy.faceID") private var faceIDUnlock = false
     @State private var locked = false
     @State private var input = ""
     @State private var wrong = false
+    @State private var faceIDTrying = false
 
     func body(content: Content) -> some View {
         ZStack {
@@ -269,18 +278,55 @@ struct PrivacyShield: ViewModifier {
                     }
                     Button("解锁") { unlock() }
                         .buttonStyle(.borderedProminent)
+                    if faceIDUnlock {
+                        Button {
+                            tryFaceID()
+                        } label: {
+                            Label("Face ID 解锁", systemImage: "faceid")
+                        }
+                        .disabled(faceIDTrying)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.ultraThinMaterial)
             }
         }
         .onAppear {
-            if !storedHash.isEmpty { locked = true }
+            if !storedHash.isEmpty {
+                locked = true
+                if faceIDUnlock { tryFaceID() }
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background, !storedHash.isEmpty {
                 locked = true
                 input = ""
+            }
+            if phase == .active, locked, faceIDUnlock {
+                tryFaceID()
+            }
+        }
+    }
+
+    private func tryFaceID() {
+        guard locked, faceIDUnlock, !faceIDTrying else { return }
+        let context = LAContext()
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) else {
+            return // 没录 Face ID / 不可用：留口令输入，不报错打扰
+        }
+        faceIDTrying = true
+        context.evaluatePolicy(
+            .deviceOwnerAuthenticationWithBiometrics,
+            localizedReason: "解锁 MissAV"
+        ) { success, _ in
+            Task { @MainActor in
+                faceIDTrying = false
+                if success {
+                    locked = false
+                    wrong = false
+                    input = ""
+                }
             }
         }
     }

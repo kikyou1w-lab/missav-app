@@ -95,6 +95,8 @@ struct VideoDetailView: View {
                                 }
                             }
 
+                            statusRow(for: detail)
+
                             HStack(spacing: 12) {
                                 if startPosition > 0 {
                                     Button {
@@ -193,6 +195,59 @@ struct VideoDetailView: View {
         .task { await load() }
     }
 
+    /// 状态行：继续播放进度 / 收藏状态 / 下载状态 / 导入字幕，
+    /// 已有功能直接露出来，不用猜有没有。
+    @ViewBuilder
+    private func statusRow(for detail: VideoDetail) -> some View {
+        let item = downloads.item(code: detail.code)
+        VStack(alignment: .leading, spacing: 6) {
+            if startPosition > 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                    Text(durationSeconds > 0
+                        ? "已定位到上次看到的 \(formatClockTime(startPosition)) / 共 \(formatClockTime(durationSeconds))"
+                        : "已定位到上次看到的 \(formatClockTime(startPosition))")
+                    Spacer()
+                    Button("从头播放") {
+                        store.saveProgress(code: detail.code, position: 0)
+                        autoplaySession += 1
+                    }
+                    .font(.caption)
+                }
+                if durationSeconds > 0 {
+                    ProgressView(value: min(max(startPosition / durationSeconds, 0), 1))
+                }
+            }
+            HStack(spacing: 14) {
+                if let folder = store.favoriteFolderName(code: detail.code) {
+                    Label("已收藏 · \(folder)", systemImage: "heart.fill")
+                        .foregroundColor(.pink)
+                }
+                if downloads.isDownloaded(code: detail.code) {
+                    Label("已下载，可离线播放", systemImage: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                } else if let item, item.state == "downloading" {
+                    Label("下载中 \(Int(item.progress * 100))%", systemImage: "arrow.down.circle")
+                } else if let item, item.state == "paused" {
+                    Label("下载已暂停 \(Int(item.progress * 100))%", systemImage: "pause.circle")
+                } else if let item, item.state == "failed" {
+                    Label("下载失败", systemImage: "exclamationmark.circle")
+                        .foregroundColor(.red)
+                }
+                if SubtitleStore.hasSubtitle(code: detail.code) {
+                    Label("已导入字幕", systemImage: "captions.bubble.fill")
+                }
+            }
+            if let item, item.state == "failed", let reason = item.failureReason {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundColor(.red)
+            }
+        }
+        .font(.caption)
+        .foregroundColor(.secondary)
+    }
+
     /// 播放用的详情：开中字时只换播放地址，编号/标题/收藏/断点都留在原版上，
     /// 断点续看和收藏不会因为切中字版而断成两条记录。
     private func playerDetail(for detail: VideoDetail) -> VideoDetail {
@@ -240,7 +295,7 @@ struct VideoDetailView: View {
                 if SubtitleStore.hasSubtitle(code: detail.code) {
                     Button("移除导入的字幕", role: .destructive) {
                         SubtitleStore.remove(code: detail.code)
-                        actionMessage = "已移除导入的字幕"
+                        actionMessage = "已移除导入的字幕，已即时生效"
                     }
                 }
             } label: {
@@ -255,7 +310,7 @@ struct VideoDetailView: View {
             if case .success(let url) = result {
                 let count = SubtitleStore.importFile(code: detail.code, from: url)
                 actionMessage = count > 0
-                    ? "字幕已导入，共 \(count) 条，重新进入播放生效"
+                    ? "字幕已导入，共 \(count) 条，已即时生效"
                     : "没能读出字幕，支持 .srt/.vtt/.ass"
             }
         }
