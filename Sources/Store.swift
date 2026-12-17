@@ -122,6 +122,13 @@ final class LibraryStore: ObservableObject {
         moveFavorite(code: card.code, toFolder: folderId)
     }
 
+    /// 详情页显示用：已收藏时返回所在收藏夹名，默认夹返回「默认收藏夹」，未收藏返回 nil。
+    func favoriteFolderName(code: String) -> String? {
+        guard isFavorite(code: code) else { return nil }
+        guard let folderId = folderMap[code] else { return "默认收藏夹" }
+        return folders.first { $0.id == folderId }?.name ?? "默认收藏夹"
+    }
+
     func favorites(inFolder folderId: String?) -> [VideoCard] {
         guard let folderId else { return favorites }
         return favorites.filter { folderMap[$0.code] == folderId }

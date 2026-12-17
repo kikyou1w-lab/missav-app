@@ -13,6 +13,7 @@ struct DownloadItem: Identifiable, Codable, Hashable {
     var state: String // downloading / paused / done / failed
     var progress: Double
     var date: Date
+    var failureReason: String? // 失败分类提示，旧数据没有此字段也能解码
     var id: String { code }
 }
 
@@ -92,7 +93,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let task = session.makeAssetDownloadTask(
             asset: asset, assetTitle: card.title, assetArtworkData: nil, options: nil
         ) else {
-            update(code: card.code, state: "failed")
+            update(code: card.code, state: "failed", failureReason: "播放地址不支持离线下载，换一条片或稍后重试")
             return
         }
         task.taskDescription = card.code
@@ -126,11 +127,42 @@ final class DownloadManager: NSObject, ObservableObject {
         persist()
     }
 
-    private func update(code: String, state: String? = nil, progress: Double? = nil) {
+    private func update(code: String, state: String? = nil, progress: Double? = nil, failureReason: String? = nil) {
         guard let i = items.firstIndex(where: { $0.code == code }) else { return }
         if let state { items[i].state = state }
         if let progress { items[i].progress = progress }
+        if state == "downloading" || state == "done" { items[i].failureReason = nil }
+        if let failureReason { items[i].failureReason = failureReason }
         persist()
+    }
+
+    /// 下载失败分类：给用户能看懂的原因和下一步，不只报「失败」。
+    nonisolated static func failureReason(for error: Error) -> String {
+        let ns = error as NSError
+        switch ns.code {
+        case NSURLErrorNotConnectedToInternet:
+            return "没网络，联网后点重试"
+        case NSURLErrorTimedOut:
+            return "连接超时，换节点或稍后重试"
+        case NSURLErrorNetworkConnectionLost:
+            return "网络中断，点重试可继续"
+        case NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+            return "连不上下载服务器，换节点后重试"
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted,
+             NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateNotYetValid:
+            return "安全连接失败，换节点后重试"
+        case NSURLErrorHTTPTooManyRedirects:
+            return "下载地址跳转异常，重新进详情页再下"
+        case NSURLErrorResourceUnavailable, NSURLErrorFileDoesNotExist:
+            return "下载地址已失效，重新进详情页刷新后再下"
+        case NSURLErrorDataLengthExceedsMaximum:
+            return "文件过大，系统拒绝下载"
+        default:
+            if ns.domain == NSCocoaErrorDomain {
+                return "保存文件失败，检查手机剩余空间后重试"
+            }
+            return "下载失败（\(ns.code)），点重试；多次失败换节点"
+        }
     }
 }
 
@@ -166,7 +198,10 @@ extension DownloadManager: AVAssetDownloadDelegate {
             }
         } catch {
             Task { @MainActor in
-                DownloadManager.shared.update(code: code, state: "failed")
+                DownloadManager.shared.update(
+                    code: code, state: "failed",
+                    failureReason: "保存文件失败，检查手机剩余空间后重试"
+                )
             }
         }
     }
@@ -179,7 +214,10 @@ extension DownloadManager: AVAssetDownloadDelegate {
         if (error as NSError).code == NSURLErrorCancelled { return }
         Task { @MainActor in
             if DownloadManager.shared.item(code: code)?.state == "downloading" {
-                DownloadManager.shared.update(code: code, state: "failed")
+                DownloadManager.shared.update(
+                    code: code, state: "failed",
+                    failureReason: DownloadManager.failureReason(for: error)
+                )
             }
         }
     }

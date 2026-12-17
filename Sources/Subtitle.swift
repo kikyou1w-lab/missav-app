@@ -10,6 +10,11 @@ struct SubtitleCue: Codable, Hashable {
     var text: String
 }
 
+extension Notification.Name {
+    /// 字幕导入/移除后广播，播放中的叠加层收到立刻重读，不用重新进播放。
+    static let missavSubtitleChanged = Notification.Name("missav.subtitle.changed")
+}
+
 enum SubtitleStore {
     static var dir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -35,6 +40,7 @@ enum SubtitleStore {
 
     static func remove(code: String) {
         try? FileManager.default.removeItem(at: fileURL(code: code))
+        NotificationCenter.default.post(name: .missavSubtitleChanged, object: code)
     }
 
     /// 导入字幕文件，返回解析出的条数；0 表示没解析出来。
@@ -50,6 +56,7 @@ enum SubtitleStore {
         guard !cues.isEmpty,
               let encoded = try? JSONEncoder().encode(cues) else { return 0 }
         try? encoded.write(to: fileURL(code: code))
+        NotificationCenter.default.post(name: .missavSubtitleChanged, object: code)
         return cues.count
     }
 
@@ -164,5 +171,10 @@ struct SubtitleOverlay: View {
         .allowsHitTesting(false)
         .onAppear { cues = SubtitleStore.load(code: code) }
         .onChange(of: code) { _, newCode in cues = SubtitleStore.load(code: newCode) }
+        .onReceive(NotificationCenter.default.publisher(for: .missavSubtitleChanged)) { note in
+            if (note.object as? String) == code {
+                cues = SubtitleStore.load(code: code)
+            }
+        }
     }
 }
