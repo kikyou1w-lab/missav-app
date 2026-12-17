@@ -26,6 +26,8 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>NSFaceIDUsageDescription</key>
+	<string>用于口令锁的 Face ID 解锁</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于把播放截图保存到相册</string>
 	<key>UIFileSharingEnabled</key>
